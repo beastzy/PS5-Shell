@@ -13,6 +13,8 @@ import select
 import shlex
 import signal
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -251,7 +253,7 @@ def _paint_settings_gradient(cr, w, h):
                     int(w), int(h), GdkPixbuf.InterpType.BILINEAR)
             surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(w), int(h))
             surface_cr = cairo.Context(surface)
-            Gdk.cairo_set_source_pixbuf(surface_cr, image, 0, 0)
+            _set_source_pb(surface_cr, image, 0, 0)
             surface_cr.paint()
             surface.flush()
             _SETTINGS_GRADIENT_CACHE[key] = surface
@@ -328,6 +330,143 @@ def sh(cmd):
 _SCALE_FILE = os.path.expanduser("~/.config/console-de/scale")
 # Selectable display scales: 100 %, 125 %, 133 %, 150 %, 166 %, 200 %.
 _DISPLAY_SCALES = [1.0, 1.25, 1.33, 1.5, 1.66, 2.0]
+
+
+def _ensure_natural_touchpad_scroll():
+    """Make touchpads scroll inverted ("natural") inside launched apps.
+
+    Scroll direction in apps is decided by the compositor, so this sets
+    <naturalScroll>yes</naturalScroll> for touchpads in labwc's rc.xml and
+    asks labwc to reload. A one-time backup of the original is kept.
+    Returns False so it can be used as a one-shot GLib timeout.
+    """
+    path = os.path.expanduser("~/.config/labwc/rc.xml")
+    try:
+        if os.path.isfile(path):
+            with open(path, "r") as handle:
+                text = handle.read()
+        else:
+            text = ""
+        original = text
+        if not text.strip():
+            text = '<?xml version="1.0"?>\n<labwc_config>\n</labwc_config>\n'
+
+        block = re.search(
+            r'(<device\s+category="touchpad"[^>]*>)(.*?)(</device>)',
+            text, re.S)
+        if block:
+            inner = block.group(2)
+            if re.search(r"<naturalScroll>", inner):
+                inner = re.sub(r"<naturalScroll>.*?</naturalScroll>",
+                               "<naturalScroll>yes</naturalScroll>", inner,
+                               flags=re.S)
+            else:
+                inner = "\n      <naturalScroll>yes</naturalScroll>" + inner
+            text = text[:block.start(2)] + inner + text[block.end(2):]
+        else:
+            device = ('    <device category="touchpad">\n'
+                      '      <naturalScroll>yes</naturalScroll>\n'
+                      '    </device>\n')
+            if "</libinput>" in text:
+                text = text.replace("</libinput>", device + "  </libinput>", 1)
+            elif "</labwc_config>" in text:
+                text = text.replace(
+                    "</labwc_config>",
+                    "  <libinput>\n" + device + "  </libinput>\n</labwc_config>", 1)
+            else:
+                _log("labwc rc.xml has no <labwc_config>; touchpad scroll unchanged")
+                return False
+
+        if text == original:
+            return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if original.strip():
+            backup = path + ".console-de.bak"
+            if not os.path.exists(backup):
+                with open(backup, "w") as handle:
+                    handle.write(original)
+        with open(path, "w") as handle:
+            handle.write(text)
+        _log("Enabled natural touchpad scrolling in labwc rc.xml")
+        try:
+            subprocess.Popen(["labwc", "--reconfigure"],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            _log(f"labwc --reconfigure failed: {exc}")
+    except Exception as exc:
+        _log(f"Could not set touchpad scroll direction: {exc}")
+    return False
+
+
+def _ensure_alt_tab_keybinds():
+    """Bind Alt+Tab / Shift+Alt+Tab in labwc to the shell's app switcher.
+
+    The keybinds call the running shell over D-Bus (gdbus) so each press is
+    instant; without gdbus they start the shell's command-line handler. The
+    original rc.xml is backed up once. Returns False for use as a GLib timeout.
+    """
+    from xml.sax.saxutils import escape
+    path = os.path.expanduser("~/.config/labwc/rc.xml")
+    mark = "console-de-switcher"
+    try:
+        if shutil.which("gdbus"):
+            base = ("gdbus call --session --dest com.console.de "
+                    "--object-path /com/console/de --method "
+                    "org.freedesktop.Application.ActivateAction")
+            nxt = f"{base} switcher-next '[]' '{{}}'"
+            prv = f"{base} switcher-prev '[]' '{{}}'"
+        else:
+            script = os.path.abspath(__file__)
+            nxt = f"{sys.executable} {script} --switcher"
+            prv = f"{sys.executable} {script} --switcher-prev"
+        block = (f"    <!-- {mark} -->\n"
+                 f'    <keybind key="A-Tab"><action name="Execute">'
+                 f"<command>{escape(nxt)}</command></action></keybind>\n"
+                 f'    <keybind key="S-A-Tab"><action name="Execute">'
+                 f"<command>{escape(prv)}</command></action></keybind>\n"
+                 f"    <!-- /{mark} -->\n")
+        original = ""
+        if os.path.isfile(path):
+            with open(path, "r") as handle:
+                original = handle.read()
+        text = original if original.strip() else (
+            '<?xml version="1.0"?>\n<labwc_config>\n</labwc_config>\n')
+        text = re.sub(rf"[ \t]*<!-- {mark} -->.*?<!-- /{mark} -->\n?", "",
+                      text, flags=re.S)
+        text = re.sub(r'[ \t]*<keybind\s+key="(?:S-)?A-Tab"[^>]*>.*?</keybind>\n?',
+                      "", text, flags=re.S)
+        if "</keyboard>" in text:
+            text = re.sub(r"[ \t]*</keyboard>", lambda _m: block + "  </keyboard>",
+                          text, count=1)
+        elif "</labwc_config>" in text:
+            text = text.replace(
+                "</labwc_config>",
+                "  <keyboard>\n    <default />\n" + block +
+                "  </keyboard>\n</labwc_config>", 1)
+        else:
+            _log("labwc rc.xml has no <labwc_config>; Alt+Tab keybind not added")
+            return False
+        if text == original:
+            return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if original.strip():
+            backup = path + ".console-de-alttab.bak"
+            if not os.path.exists(backup):
+                with open(backup, "w") as handle:
+                    handle.write(original)
+        with open(path, "w") as handle:
+            handle.write(text)
+        _log("Added Alt+Tab switcher keybinds to labwc rc.xml")
+        try:
+            subprocess.Popen(["labwc", "--reconfigure"],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            _log(f"labwc --reconfigure failed: {exc}")
+    except Exception as exc:
+        _log(f"Could not add Alt+Tab keybinds: {exc}")
+    return False
 
 
 def _read_display_scale(default=2.0):
@@ -696,11 +835,11 @@ class GameTile(Gtk.DrawingArea):
                 cr.translate(-self.pb.get_width() * 0.5,
                              -self.pb.get_height() * 0.5)
             else:
-                Gdk.cairo_set_source_pixbuf(cr, self.pb, 0, 0)
+                _set_source_pb(cr, self.pb, 0, 0)
                 cr.paint()
                 cr.restore()
                 return
-            Gdk.cairo_set_source_pixbuf(cr, self.pb, 0, 0)
+            _set_source_pb(cr, self.pb, 0, 0)
             cr.paint()
             cr.restore()
         else:
@@ -836,8 +975,328 @@ def desktop_apps():
     return apps
 
 
+# ---- Performance helpers: cached pixbuf->cairo surfaces, stale-while-revalidate ----
+
+import collections
+
+_PB_LOCK = threading.Lock()
+_PB_SURFACES = collections.OrderedDict()
+_PB_SCALED = collections.OrderedDict()
+_PB_LIMIT = 192
+
+
+def _pb_surface(pb):
+    """Convert a pixbuf to a cairo surface once; Gdk redoes it on every paint."""
+    key = id(pb)
+    with _PB_LOCK:
+        hit = _PB_SURFACES.get(key)
+        if hit is not None and hit[0] is pb:
+            _PB_SURFACES.move_to_end(key)
+            return hit[1]
+    surface = cairo.ImageSurface(
+        cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+    ctx = cairo.Context(surface)
+    Gdk.cairo_set_source_pixbuf(ctx, pb, 0, 0)
+    ctx.paint()
+    surface.flush()
+    with _PB_LOCK:
+        _PB_SURFACES[key] = (pb, surface)
+        while len(_PB_SURFACES) > _PB_LIMIT:
+            _PB_SURFACES.popitem(last=False)
+    return surface
+
+
+def _set_source_pb(cr, pb, x=0, y=0):
+    try:
+        cr.set_source_surface(_pb_surface(pb), x, y)
+    except Exception:
+        Gdk.cairo_set_source_pixbuf(cr, pb, x, y)
+
+
+def _scaled_pb(pb, width, height):
+    """scale_simple with a cache, so draw handlers never rescale per frame."""
+    width, height = int(width), int(height)
+    if pb.get_width() == width and pb.get_height() == height:
+        return pb
+    key = (id(pb), width, height)
+    with _PB_LOCK:
+        hit = _PB_SCALED.get(key)
+        if hit is not None and hit[0] is pb:
+            _PB_SCALED.move_to_end(key)
+            return hit[1]
+    scaled = pb.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
+    with _PB_LOCK:
+        _PB_SCALED[key] = (pb, scaled)
+        while len(_PB_SCALED) > 48:
+            _PB_SCALED.popitem(last=False)
+    return scaled
+
+
+_VIGNETTE_CACHE = {}
+
+
+def _vignette_surface(width, height):
+    key = (width, height)
+    surface = _VIGNETTE_CACHE.get(key)
+    if surface is None:
+        _VIGNETTE_CACHE.clear()
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        ctx = cairo.Context(surface)
+        gradient = cairo.RadialGradient(
+            width * 0.5, height * 0.5, min(width, height) * 0.12,
+            width * 0.5, height * 0.5, math.hypot(width * 0.5, height * 0.5))
+        gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0)
+        gradient.add_color_stop_rgba(0.55, 0.0, 0.0, 0.0, 0.08)
+        gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.55)
+        ctx.set_source(gradient)
+        ctx.paint()
+        surface.flush()
+        _VIGNETTE_CACHE[key] = surface
+    return surface
+
+
+_SWR = {}
+_SWR_LOCK = threading.Lock()
+
+
+def _swr(key, ttl, fn):
+    """Stale-while-revalidate: answer instantly from cache, refresh off-thread.
+
+    The first call computes synchronously; later calls never block the UI
+    thread, and a stale value is refreshed in the background.
+    """
+    now = time.monotonic()
+    with _SWR_LOCK:
+        entry = _SWR.get(key)
+    if entry is None:
+        value = fn()
+        with _SWR_LOCK:
+            _SWR[key] = [time.monotonic(), value, False]
+        return value
+    stamp, value, busy = entry
+    if now - stamp > ttl and not busy:
+        entry[2] = True
+
+        def refresh():
+            try:
+                fresh = fn()
+                entry[1] = fresh
+            except Exception:
+                pass
+            entry[0] = time.monotonic()
+            entry[2] = False
+        threading.Thread(target=refresh, name="swr", daemon=True).start()
+    return entry[1]
+
+
+class _PerfMonitor:
+    """Opt-in frame-time overlay (CONSOLE_DE_PERF=1 or ~/.config/console-de/perf)."""
+
+    @staticmethod
+    def enabled():
+        return bool(os.environ.get("CONSOLE_DE_PERF")) or os.path.exists(
+            os.path.expanduser("~/.config/console-de/perf"))
+
+    def __init__(self, window, overlay):
+        self.deltas = []
+        self.last_frame = None
+        self.stalls = 0
+        self.worst_stall = 0.0
+        self.label = Gtk.Label()
+        self.label.set_halign(Gtk.Align.END)
+        self.label.set_valign(Gtk.Align.START)
+        self.label.set_margin_top(8)
+        self.label.set_margin_end(12)
+        self.label.override_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.6, 1.0, 0.7, 1))
+        self.label.override_background_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0, 0, 0, 0.6))
+        overlay.add_overlay(self.label)
+        try:
+            overlay.set_overlay_pass_through(self.label, True)
+        except Exception:
+            pass
+        window.add_tick_callback(self._tick)
+        self._wd_last = time.monotonic()
+        GLib.timeout_add(50, self._watchdog)
+        GLib.timeout_add(500, self._report)
+
+    def _tick(self, _widget, clock):
+        now = clock.get_frame_time() / 1e6
+        if self.last_frame is not None:
+            delta = now - self.last_frame
+            if delta < 0.25:          # larger gaps are idle, not jank
+                self.deltas.append(delta)
+        self.last_frame = now
+        return True
+
+    def _watchdog(self):
+        now = time.monotonic()
+        late = now - self._wd_last - 0.05
+        self._wd_last = now
+        if late > 0.03:
+            self.stalls += 1
+            self.worst_stall = max(self.worst_stall, late)
+            _log(f"PERF: UI thread stalled {late * 1000:.0f} ms")
+        return True
+
+    def _report(self):
+        deltas, self.deltas = self.deltas, []
+        if deltas:
+            ordered = sorted(deltas)
+            median = ordered[len(ordered) // 2]
+            jank = sum(1 for d in deltas if d > median * 1.5 + 0.002)
+            text = (f"{len(deltas) * 2} fps  avg {sum(deltas) / len(deltas) * 1000:.1f} ms"
+                    f"  worst {ordered[-1] * 1000:.0f} ms  jank {jank}"
+                    f"  stalls {self.stalls}")
+            if jank:
+                _log(f"PERF: {jank} janky frames, worst {ordered[-1] * 1000:.0f} ms")
+        else:
+            text = f"idle  stalls {self.stalls}"
+        self.label.set_text(text)
+        return True
+
+
+class _WaylandToplevels:
+    """Tiny wlr-foreign-toplevel-management client over the Wayland socket.
+
+    Lists the compositor's windows and can minimize / restore / activate one,
+    with no external tool. One short-lived connection per use.
+    """
+
+    OP_SET_MINIMIZED = 2
+    OP_UNSET_MINIMIZED = 3
+    OP_ACTIVATE = 4
+
+    def __init__(self):
+        self.sock = None
+        self.buf = b""
+        self.next_id = 3     # id 2 is the registry
+        self.globals = {}
+        self.toplevels = {}
+        self.done = set()
+        self.mgr_id = None
+        self.seat_id = None
+
+    # -- wire helpers --
+    @staticmethod
+    def _str(value):
+        raw = value.encode() + b"\0"
+        return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+    def _alloc(self):
+        new = self.next_id
+        self.next_id += 1
+        return new
+
+    def _send(self, obj, opcode, payload=b""):
+        self.sock.sendall(struct.pack(
+            "<II", obj, ((8 + len(payload)) << 16) | opcode) + payload)
+
+    @staticmethod
+    def _read_str(body, off):
+        length = struct.unpack_from("<I", body, off)[0]
+        text = body[off + 4:off + 4 + max(0, length - 1)].decode("utf-8", "replace")
+        return text, off + 4 + ((length + 3) & ~3)
+
+    def _dispatch(self, obj, opcode, body):
+        if obj == 1:
+            if opcode == 0:
+                raise RuntimeError("Wayland protocol error")
+            return
+        if obj == 2 and opcode == 0:                       # registry.global
+            name = struct.unpack_from("<I", body, 0)[0]
+            iface, off = self._read_str(body, 4)
+            version = struct.unpack_from("<I", body, off)[0]
+            self.globals.setdefault(iface, (name, version))
+        elif obj == self.mgr_id and opcode == 0:           # manager.toplevel
+            handle = struct.unpack_from("<I", body, 0)[0]
+            self.toplevels[handle] = {"id": handle, "title": "", "app_id": "",
+                                      "state": set()}
+        elif obj in self.toplevels:
+            entry = self.toplevels[obj]
+            if opcode == 0:
+                entry["title"], _ = self._read_str(body, 0)
+            elif opcode == 1:
+                entry["app_id"], _ = self._read_str(body, 0)
+            elif opcode == 4:
+                length = struct.unpack_from("<I", body, 0)[0]
+                entry["state"] = {struct.unpack_from("<I", body, 4 + i)[0]
+                                  for i in range(0, length, 4)}
+            elif opcode == 6:
+                del self.toplevels[obj]
+        elif opcode == 0 and len(body) == 4 and obj in self._callbacks:
+            self.done.add(obj)
+
+    _callbacks = ()
+
+    def _pump(self, wait_for):
+        while wait_for not in self.done:
+            while len(self.buf) >= 8:
+                obj, word = struct.unpack_from("<II", self.buf, 0)
+                size = word >> 16
+                if size < 8 or len(self.buf) < size:
+                    break
+                body = self.buf[8:size]
+                self.buf = self.buf[size:]
+                self._dispatch(obj, word & 0xFFFF, body)
+                if wait_for in self.done:
+                    return
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("Wayland connection closed")
+            self.buf += chunk
+
+    def roundtrip(self):
+        callback = self._alloc()
+        self._callbacks = set(self._callbacks) | {callback}
+        self._send(1, 0, struct.pack("<I", callback))
+        self._pump(callback)
+
+    # -- public --
+    def open(self):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        display = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        path = display if os.path.isabs(display) else os.path.join(runtime, display)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(2.0)
+        self.sock.connect(path)
+        self._send(1, 1, struct.pack("<I", 2))             # get_registry -> id 2
+        self.roundtrip()
+        for iface, version in (("zwlr_foreign_toplevel_manager_v1", 3),
+                               ("wl_seat", 1)):
+            if iface not in self.globals:
+                if iface == "wl_seat":
+                    continue
+                raise RuntimeError(f"compositor lacks {iface}")
+            name, offered = self.globals[iface]
+            version = min(version, offered)
+            new = self._alloc()
+            self._send(2, 0, struct.pack("<I", name) + self._str(iface) +
+                       struct.pack("<II", version, new))
+            if iface == "wl_seat":
+                self.seat_id = new
+            else:
+                self.mgr_id = new
+        self.roundtrip()
+        self.roundtrip()           # every toplevel's initial state has arrived
+
+    def request(self, handle, opcode, *args):
+        self._send(handle, opcode, b"".join(struct.pack("<I", a) for a in args))
+
+    def close(self):
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except OSError:
+            pass
+
+
 class ShellWindow(Gtk.ApplicationWindow):
     TABS = ["Games", "Apps"]
+    # Page id behind each header tab: Games, Apps carousel (4). The All Apps
+    # grid (1) is hidden and reached through the Apps Library tile.
+    HEADER_TAB_IDS = (0, 4)
     CAROUSEL_GAME_LIMIT = 7  # game tiles; Game Library is always the 8th, last
 
     def __init__(self, app):
@@ -953,6 +1412,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.tab_bar_focused = False
         self._orbit_started_at = time.monotonic()
         self._orbit_timer_id = None
+        self._orbit_frame_time = 0.0
         self.gsel = 0
         self.asel = 0
         # Recently-launched item promoted to front a few seconds after launch
@@ -993,6 +1453,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._car_anim_id = None     # tick-callback id while animating
         self._car_offset_current = 0.0
         self._car_g_from = []        # per-tile 'selected growth' (0..1) when the animation began
+        self._init_home_apps()       # Apps tab carousel state
         self._startup_hidden = False
         self._carousel_intro_started = False
         self._carousel_intro_active = False
@@ -1060,6 +1521,9 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._raw_hid_capture_stop = threading.Event()
         self._raw_hid_capture_button_down = False
         self._gamepad_passthrough_active = False
+        self._bridge_launch_id = None   # launch id of an app driven by the controller->keyboard bridge
+        self._bridge_kbd = None
+        self._bridge_down = {}          # input source -> key currently held for it
         self._game_input_probe_remaining = 0
         self._guide_control_center_pending = False
         self._raw_hid_capture_stop.set()
@@ -1157,6 +1621,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         # Its current shortcut, startup timing, and toggle/input handling stay
         # unchanged; this only avoids constructing the UI on its first open.
         self._create_control_center(overlay)
+        if _PerfMonitor.enabled():
+            self._perf = _PerfMonitor(self, overlay)
         self.show_all()
         # Nothing under the intro is visible, so keep the home UI out of the
         # draw pass entirely until the transition reveals it.
@@ -1164,7 +1630,9 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.topbar.hide()
         self._set_pointer_cursor_visible(False)
         self._orbit_last_frame_time = 0.0
+        self._orbit_frame_time = 0.0
         self._orbit_timer_id = self.add_tick_callback(self._tick_orbit_border)
+        self._session_timer_id = GLib.timeout_add(500, self._session_reconcile)
         # Load carousel art pixbufs after window is shown
         GLib.timeout_add(200, self._load_carousel_pixbufs)
 
@@ -1182,6 +1650,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         _log("ShellWindow created")
 
     def _set_shell_layer(self, layer):
+        self._shell_layer_name = layer
+        self._layer_changed_at = time.monotonic()
         if not self._shell_layer_shell:
             return
         try:
@@ -1357,10 +1827,15 @@ class ShellWindow(Gtk.ApplicationWindow):
             frame.connect_after("draw", self._draw_orbit_widget)
             btn = Gtk.Label(label=name)
             btn.set_name("tab-label")
+            # Layout identical to the original (label + frame margins sum to
+            # the same as before) so the top bar does not move; the label's
+            # side margin just moves from the frame into the frame's padding.
             btn.set_margin_top(self._font_px(8))
             btn.set_margin_bottom(self._font_px(8))
-            frame.set_margin_start(self._sw_pct(1.5))
-            frame.set_margin_end(self._sw_pct(1.5))
+            btn.set_margin_start(self._sw_pct(0.9))
+            btn.set_margin_end(self._sw_pct(0.9))
+            frame.set_margin_start(self._sw_pct(0.6))
+            frame.set_margin_end(self._sw_pct(0.6))
             btn.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.6, 0.6, 0.6, 1.0))
             frame.add(btn)
             hbox.pack_start(frame, False, False, 0)
@@ -1496,6 +1971,8 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self.control_center_window.set_visual(screen.get_rgba_visual())
             self.control_center_window.override_background_color(
                 Gtk.StateFlags.NORMAL, Gdk.RGBA(0.0, 0.0, 0.0, 0.0))
+            self.control_center_window.connect("key-press-event", self._on_cc_key_press)
+            self.control_center_window.connect("key-release-event", self._on_cc_key_release)
             self.control_center_window.connect("key-press-event", self.on_key)
             GtkLayerShell.init_for_window(self.control_center_window)
             GtkLayerShell.set_namespace(
@@ -1533,7 +2010,13 @@ class ShellWindow(Gtk.ApplicationWindow):
         dim.set_hexpand(True)
         dim.set_vexpand(True)
         dim.override_background_color(
-            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.006, 0.008, 0.012, 0.78))
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.0, 0.0, 0.0, 0.0))
+        dim_gradient = Gtk.DrawingArea()
+        dim_gradient.set_hexpand(True)
+        dim_gradient.set_vexpand(True)
+        dim_gradient.set_sensitive(False)
+        dim_gradient.connect("draw", self._draw_control_center_dim)
+        dim.add(dim_gradient)
         dim.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         dim.connect("button-press-event", self._on_control_center_dim_press)
         layer.add(dim)
@@ -1554,13 +2037,14 @@ class ShellWindow(Gtk.ApplicationWindow):
         layer.add_overlay(dock)
 
         names = (
-            "Home", "Storage", "Notifications", "Friends", "Music",
-            "Game Alerts", "Sound", "Microphone", "Controller", "Profile",
-            "Power",
+            "Home", "App Switcher", "Notifications", "Friends",
+            "Music", "Game Alerts", "Sound", "Microphone", "Controller",
+            "Profile", "Power",
         )
         icon_names = (
-            "home", "storage", "notifications", "friends", "music",
-            "alert", "volume", "microphone", "controller", "profile", "power",
+            "home", "storage", "notifications", "friends",
+            "music", "alert", "volume", "microphone", "controller",
+            "profile", "power",
         )
         icon_dir = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "icons", "control_center")
@@ -1643,7 +2127,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.control_center_power_card.set_valign(Gtk.Align.END)
         self.control_center_power_card.set_margin_start(
             self._sw_pct((100 - CC_CELL_PCT * len(names)) / 2)
-            + self._sw_pct(CC_CELL_PCT) * 10
+            + self._sw_pct(CC_CELL_PCT) * names.index("Power")
             + self._sw_pct(CC_CELL_PCT / 2) - self._sw_pct(6.5))
         self.control_center_power_card.set_margin_bottom(
             self._sh_pct(CC_BOTTOM_PCT + 9.0))
@@ -1663,6 +2147,28 @@ class ShellWindow(Gtk.ApplicationWindow):
         layer.add_overlay(self.control_center_power_card)
         self.control_center_power_card.hide()
         self._update_control_center_power_focus()
+
+        # App Switcher list opens directly above its icon, like Power does.
+        switch_width = self._sw_pct(20)
+        self.control_center_switch_card = Gtk.Frame()
+        self.control_center_switch_card.set_no_show_all(True)
+        self.control_center_switch_card.set_shadow_type(Gtk.ShadowType.NONE)
+        self.control_center_switch_card.set_halign(Gtk.Align.START)
+        self.control_center_switch_card.set_valign(Gtk.Align.END)
+        self.control_center_switch_card.set_margin_start(max(0,
+            self._sw_pct((100 - CC_CELL_PCT * len(names)) / 2)
+            + self._sw_pct(CC_CELL_PCT) * names.index("App Switcher")
+            + self._sw_pct(CC_CELL_PCT / 2) - switch_width // 2))
+        self.control_center_switch_card.set_margin_bottom(
+            self._sh_pct(CC_BOTTOM_PCT + 9.0))
+        self.control_center_switch_card.set_size_request(switch_width, -1)
+        self.control_center_switch_card.override_background_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.10, 0.12, 0.16, 0.98))
+        self.control_center_switch_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.control_center_switch_card.add(self.control_center_switch_box)
+        layer.add_overlay(self.control_center_switch_card)
+        self.control_center_switch_card.hide()
 
         if self.control_center_window is not None:
             self.control_center_window.add(self.control_center_overlay)
@@ -1764,6 +2270,7 @@ class ShellWindow(Gtk.ApplicationWindow):
             return_to_game = self._control_center_return_to_game
         self.control_center_open = False
         self.control_center_power_open = False
+        self._hide_switch_menu()
         self._control_center_return_to_game = False
         if self.control_center_power_card is not None:
             self.control_center_power_card.hide()
@@ -1818,13 +2325,19 @@ class ShellWindow(Gtk.ApplicationWindow):
         width, height = allocation.width, allocation.height
         if width <= 0 or height <= 0:
             return False
-        radius = math.hypot(width * 0.5, height * 0.5)
-        gradient = cairo.RadialGradient(
-            width * 0.5, height * 0.5, min(width, height) * 0.12,
-            width * 0.5, height * 0.5, radius)
-        gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0)
-        gradient.add_color_stop_rgba(0.55, 0.0, 0.0, 0.0, 0.08)
-        gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.55)
+        cr.set_source_surface(_vignette_surface(width, height), 0, 0)
+        cr.paint()
+        return False
+
+    def _draw_control_center_dim(self, widget, cr):
+        """Keep the existing lower-screen dim, fading it toward the top."""
+        allocation = widget.get_allocation()
+        width, height = allocation.width, allocation.height
+        if width <= 0 or height <= 0:
+            return False
+        gradient = cairo.LinearGradient(0, 0, 0, height)
+        gradient.add_color_stop_rgba(0.0, 0.006, 0.008, 0.012, 0.30)
+        gradient.add_color_stop_rgba(1.0, 0.006, 0.008, 0.012, 0.78)
         cr.set_source(gradient)
         cr.rectangle(0, 0, width, height)
         cr.fill()
@@ -1846,7 +2359,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         index = self.control_center_selected
         name = self.control_center_items[index]["name"]
         self._play_sfx("PS5_Select")
-        if index == 0:
+        if name == "Home":
             _log("Control Center Home selected; dispatching Labwc Super+Tab")
             self._close_control_center(
                 return_to_game=False, preserve_underlay=True)
@@ -1857,20 +2370,19 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self._bring_de_home(controller_already_owns_gamepad=True)
                 self._set_tab(0)
                 self._update_play_button_label()
-        elif index == 4:
-            if self._music_paused:
-                self._resume_music()
-            else:
-                self._pause_music()
-        elif index == 6:
+        elif name == "App Switcher":
+            self._show_control_center_switch_menu(1)
+        elif name == "Music":
+            self._show_control_center_music_menu()
+        elif name == "Sound":
             self._toggle_audio_mute("@DEFAULT_AUDIO_SINK@")
-        elif index == 7:
+        elif name == "Microphone":
             self._toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@")
-        elif index == 8:
+        elif name == "Controller":
             self._refresh_status_notice_data()
             self._show_toast("Controller connected" if self._pad_dev else
                              "No controller connected")
-        elif index == 10:
+        elif name == "Power":
             self._show_control_center_power_menu()
         else:
             self._show_toast(f"{name} control is not available in this DE")
@@ -1878,6 +2390,8 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _force_home_foreground(self, attempt=0):
         """Re-raise the shell after the Control Center layer has been hidden."""
         self._home_foreground_timer = None
+        if self._app_owns_screen():
+            return False
         hold_home = bool(
             self._user_requested_de_foreground and self._active_game_appid and
             self._is_launched_game_running() and not self.control_center_open)
@@ -1914,6 +2428,7 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _bring_de_home(self, controller_already_owns_gamepad=False):
         """Raise the existing DE and take controller ownership for navigation."""
         self._guide_control_center_pending = False
+        self._bridge_release_all()
         if not self._active_game_appid:
             latest_game = self._latest_running_game_record()
             if latest_game is not None:
@@ -1929,6 +2444,7 @@ class ShellWindow(Gtk.ApplicationWindow):
                             self._is_launched_game_running())
         if self.control_center_open:
             self._toggle_control_center()
+        self._front_record_id = None
         self._user_requested_de_foreground = game_running
         self._active_external_app = False
         self._active_external_launch_id = None
@@ -2072,6 +2588,10 @@ class ShellWindow(Gtk.ApplicationWindow):
             400, self._suspend_background_game)
 
     def _suspend_background_game(self):
+        self._io_submit(self._suspend_background_game_impl)
+        return False
+
+    def _suspend_background_game_impl(self):
         """Mute the game's Pulse/PipeWire streams without stopping its processes."""
         self._background_suspend_timer = None
         if (not self._user_requested_de_foreground or
@@ -2137,6 +2657,9 @@ class ShellWindow(Gtk.ApplicationWindow):
         return False
 
     def _resume_background_audio(self):
+        self._io_submit(self._resume_background_audio_impl)
+
+    def _resume_background_audio_impl(self):
         """Restore audio for the active game, including streams recreated on resume."""
         pactl = shutil.which("pactl")
         if not pactl:
@@ -2329,10 +2852,8 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _paint_status_notice_background(self, cr, width, height, image):
         if image is None:
             return
-        scaled = image
-        if image.get_width() != width or image.get_height() != height:
-            scaled = image.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
-        Gdk.cairo_set_source_pixbuf(cr, scaled, 0, 0)
+        scaled = _scaled_pb(image, width, height)
+        _set_source_pb(cr, scaled, 0, 0)
         cr.paint()
 
     @staticmethod
@@ -2342,7 +2863,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         cr.save()
         cr.translate(x, y)
         cr.scale(width / image.get_width(), height / image.get_height())
-        Gdk.cairo_set_source_pixbuf(cr, image, 0, 0)
+        _set_source_pb(cr, image, 0, 0)
         cr.paint()
         cr.restore()
 
@@ -2696,6 +3217,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.stack.set_transition_duration(200)
         self.stack.add_named(self._create_games_page(), "games")
         self.stack.add_named(self._create_apps_page(), "apps")
+        self.stack.add_named(self._create_home_apps_page(), "home_apps")
         self.stack.add_named(self._create_settings_page(), "settings")
         self.stack.add_named(self._create_all_games_page(), "all_games")
         parent.pack_start(self.stack, True, True, 0)
@@ -3008,7 +3530,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             "pids": set(), "ever_seen": False,
             "last_seen": time.monotonic(),
         }
+        game_record["last_foreground"] = time.monotonic()
         self._opened_applications.append(game_record)
+        self._front_record_id = game_record["id"]
         self._set_shell_layer("bottom")
         self.set_keep_above(False)
         self._ungrab_gamepad()
@@ -3212,8 +3736,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         for tile in tiles:
             tile.set_opacity(0.0)
 
-        def frame(_widget, _frame_clock, _user_data=None):
-            elapsed = time.monotonic() - started
+        def frame(_widget, frame_clock, _user_data=None):
+            elapsed = frame_clock.get_frame_time() / 1_000_000.0 - started
             complete = True
             for index, tile in enumerate(tiles):
                 progress = max(0.0, min(1.0, (elapsed - index * stagger) / duration))
@@ -4275,23 +4799,28 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.destroy()
 
     def _set_tab(self, idx):
-        if idx not in (0, 1, 2, 3):
+        if idx not in (0, 1, 2, 3, 4):
             return
         self._close_scale_dropdown()
         previous_tab = self.tab
-        page_name = ("games", "apps", "settings", "all_games")[idx]
-        page_label = ("Games", "Apps", "Settings", "All Games")[idx]
+        page_name = ("games", "apps", "settings", "all_games", "home_apps")[idx]
+        page_label = ("Games", "All Apps", "Settings", "All Games", "Apps")[idx]
         _log(f"Page: {page_label}")
         self.tab = idx
+        if idx != 1:
+            self._all_apps_from_library = False
+        if idx != previous_tab:
+            self._reset_page_position(idx)
         if idx == 1:
             self._start_app_tile_build()
         self._sync_settings_stats_timer()
-        if idx in (0, 1):
-            self.tab_focus_idx = (0, 1)[idx]
+        if idx in self.HEADER_TAB_IDS:
+            self.tab_focus_idx = self.HEADER_TAB_IDS.index(idx)
         self._update_tab_focus_frame()
-        active_header_tab = idx
+        active_header_tab = (self.HEADER_TAB_IDS.index(idx)
+                             if idx in self.HEADER_TAB_IDS else -1)
         for i, lbl in enumerate(self.tab_labels):
-            if idx in (0, 1) and i == active_header_tab:
+            if i == active_header_tab:
                 lbl.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1.0, 1.0, 1.0, 1.0))
                 # Active tab: bold + slightly larger
                 desc = Pango.FontDescription()
@@ -4318,8 +4847,40 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._sync_settings_stats_timer()
         elif idx == 3:
             self._refresh_all_games_selection()
+        elif idx == 4:
+            self._refresh_home_selection()
         self._sync_background()
         _log(f"Page: {page_label}")
+
+    def _reset_page_position(self, idx):
+        """Put a page back at its default position when switching to it."""
+        if idx == 0:
+            self.gsel = 0
+            self.play_btn_focused = False
+            self.more_btn_focused = False
+            self._set_play_button_highlight(False)
+            self._set_more_button_highlight(False)
+            if self.games:
+                self._refresh_selection()
+        elif idx == 4:
+            self.hsel = 0
+            self.home_open_focused = False
+            self.home_more_focused = False
+            self._set_home_open_highlight(False)
+            self._set_home_more_highlight(False)
+            self._cancel_home_anim()
+        elif idx == 1:
+            self.asel = 0
+            self.app_scrolled.get_vadjustment().set_value(0)
+        elif idx == 3:
+            self.all_games_sel = 0
+            self.all_games_scrolled.get_vadjustment().set_value(0)
+        elif idx == 2:
+            self.settings_pane = 0
+            self.settings_cat = 0
+            self.settings_opt = 0
+            if getattr(self, "settings_data", None):
+                self._rebuild_options()
 
     def _update_tab_focus_frame(self):
         """Show the white selection frame on the focused header item."""
@@ -4351,8 +4912,7 @@ class ShellWindow(Gtk.ApplicationWindow):
             frame.queue_draw()
 
     def _enter_tab_bar(self):
-        self.tab_focus_idx = (len(self.TABS) + 1 if self.tab == 2
-                              else 0 if self.tab == 3 else self.tab)
+        self.tab_focus_idx = self._header_index_for_tab(self.tab)
         self.tab_bar_focused = True
         self._update_tab_focus_frame()
         if hasattr(self, "carousel"):
@@ -4363,6 +4923,8 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._refresh_settings_highlight()
         elif self.tab == 3:
             self._refresh_all_games_selection()
+        elif self.tab == 4:
+            self.home_carousel.queue_draw()
         self._play_sfx("PS5_Change")
         focused_label = (self.TABS[self.tab_focus_idx]
                          if self.tab_focus_idx < len(self.TABS)
@@ -4378,9 +4940,9 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.tab_bar_focused = False
         self._update_tab_focus_frame()
         if commit and idx < len(self.TABS):
-            self._set_tab((0, 1)[idx])
+            self._set_tab(self.HEADER_TAB_IDS[idx])
         else:
-            self.tab_focus_idx = self.tab
+            self.tab_focus_idx = self._header_index_for_tab(self.tab)
         if hasattr(self, "carousel"):
             self.carousel.queue_draw()
         if self.tab == 1:
@@ -4389,6 +4951,8 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._refresh_settings_highlight()
         elif self.tab == 3:
             self._refresh_all_games_selection()
+        elif self.tab == 4:
+            self.home_carousel.queue_draw()
         self._play_sfx("PS5_Change")
 
     def _move_tab_focus(self, direction):
@@ -4431,9 +4995,13 @@ class ShellWindow(Gtk.ApplicationWindow):
             return False
         else:
             radius = min(self._font_px(9), alloc.width / 4, alloc.height / 4)
+        # Header tabs: the label's line box is much taller than its letters,
+        # so pull the border in top and bottom to hug the text.
+        v_inset = (inset + self._font_px(5)
+                   if widget in self.tab_focus_frames else inset)
         self._paint_orbit_border(
-            cr, inset, inset, alloc.width - 2 * inset,
-            alloc.height - 2 * inset,
+            cr, inset, v_inset, alloc.width - 2 * inset,
+            alloc.height - 2 * v_inset,
             radius, max(2.0, self._font_px(1)))
         return False
 
@@ -4532,13 +5100,16 @@ class ShellWindow(Gtk.ApplicationWindow):
         cr.restore()
 
     def _tick_orbit_border(self, _widget, frame_clock, _user_data=None):
-        """Refresh the selected glow at 30 fps while the home UI is visible."""
+        """Advance the selected glow every display frame while the home UI is visible."""
         if not self._startup_hidden:
             return True
         frame_time = frame_clock.get_frame_time() / 1_000_000.0
         if frame_time - self._orbit_last_frame_time < 1.0 / 30.0:
             return True
         self._orbit_last_frame_time = frame_time
+        self._orbit_frame_time = frame_time
+        if self._car_animating or self._h_animating:
+            return True  # the belt animation already repaints every frame
         if self.tab_bar_focused:
             if self.tab_focus_idx < len(self.TABS):
                 self.tab_focus_frames[self.tab_focus_idx].queue_draw()
@@ -4552,6 +5123,8 @@ class ShellWindow(Gtk.ApplicationWindow):
             self.app_tiles[self.asel].queue_draw()
         elif self.tab == 3 and self.all_games_sel < len(self.all_game_tiles):
             self.all_game_tiles[self.all_games_sel].queue_draw()
+        elif self.tab == 4:
+            self.home_carousel.queue_draw()
         elif self.tab == 2:
             if self.settings_pane == 0 and self.settings_cat < len(self.cat_rows):
                 self.cat_rows[self.settings_cat].queue_draw()
@@ -4587,7 +5160,7 @@ class ShellWindow(Gtk.ApplicationWindow):
                 cr.save()
                 cr.translate((w - pw * scale) / 2.0, (h - ph * scale) / 2.0)
                 cr.scale(scale, scale)
-                Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+                _set_source_pb(cr, pb, 0, 0)
                 cr.paint()
                 cr.restore()
         grad = cairo.LinearGradient(0, 0, w, 0)
@@ -4606,8 +5179,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         """Show selected game's key art on Games tab; dark gradient elsewhere."""
         try:
             pb = None
-            if self.tab in (1, 3):
-                # Apps and All Games share the Game Library tile's background
+            if self.tab in (1, 3, 4):
+                # Apps, All Apps and All Games share the Game Library tile's background
                 bg_path = os.path.expanduser(
                     "~/.config/console-de/icons/ps-background.png")
                 if os.path.isfile(bg_path):
@@ -4636,7 +5209,7 @@ class ShellWindow(Gtk.ApplicationWindow):
                     else:
                         _log(f"No BG art found for appid={g.get('appid')}")
             ps_bg = bool(pb is not None and (
-                self.tab in (1, 3) or
+                self.tab in (1, 3, 4) or
                 (self.tab == 0 and self.games and
                  self.games[self.gsel].get('library'))))
             composed = self._compose_background(pb, heavy_shade=not ps_bg)
@@ -4765,6 +5338,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             if name == "PS5_Change":
                 # Change sound on navigation
                 cmd += ["-af", "volume=4"]
+            elif name in ("PS5_Select", "Cancel"):
+                # Keep cancel feedback at the same level as selection.
+                cmd += ["-af", "volume=2.1"]
             else:
                 # Select sound on confirm
                 cmd += ["-af", "volume=2.1"]
@@ -4784,7 +5360,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._scale_dropdown_move(-1)
             return
         if self.control_center_open:
-            if self.control_center_power_open:
+            if self.control_center_switch_open:
+                self._move_control_center_switch_choice(-1)
+            elif self.control_center_power_open:
                 self._move_control_center_power_choice(-1)
             return
         if self.tab_bar_focused:
@@ -4802,6 +5380,22 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self.play_btn_focused = False
                 self._set_play_button_highlight(False)
                 self.carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+            self._enter_tab_bar()
+        elif self.tab == 4:
+            if self.home_more_focused:
+                self.home_more_focused = False
+                self._set_home_more_highlight(False)
+                self.home_open_focused = True
+                self._set_home_open_highlight(True)
+                self.home_carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+            if self.home_open_focused:
+                self.home_open_focused = False
+                self._set_home_open_highlight(False)
+                self.home_carousel.queue_draw()
                 self._play_sfx("PS5_Change")
                 return
             self._enter_tab_bar()
@@ -4843,7 +5437,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._scale_dropdown_move(1)
             return
         if self.control_center_open:
-            if self.control_center_power_open:
+            if self.control_center_switch_open:
+                self._move_control_center_switch_choice(1)
+            elif self.control_center_power_open:
                 self._move_control_center_power_choice(1)
             return
         if self.tab_bar_focused:
@@ -4855,6 +5451,14 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self.play_btn_focused = True
                 self._set_play_button_highlight(True)
                 self.carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+        elif self.tab == 4 and self.home_apps:
+            if (not self.home_open_focused and
+                    not self.home_apps[self.hsel].get('library')):
+                self.home_open_focused = True
+                self._set_home_open_highlight(True)
+                self.home_carousel.queue_draw()
                 self._play_sfx("PS5_Change")
                 return
         elif self.tab == 1 and self.apps:
@@ -4889,6 +5493,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._scale_dropdown_move(-3)  # jump up
             return
         if self.control_center_open:
+            if self.control_center_switch_open:
+                self._move_control_center_switch_choice(-1)
+                return
             if self.control_center_power_open:
                 self._move_control_center_power_choice(-1)
                 return
@@ -4916,6 +5523,24 @@ class ShellWindow(Gtk.ApplicationWindow):
             prev = self.gsel
             self.gsel = max(self.gsel - 1, 0)
             self._refresh_selection(prev=prev)
+            self._play_sfx("PS5_Change")
+        elif self.tab == 4 and self.home_apps:
+            if self.home_more_focused:
+                self.home_more_focused = False
+                self._set_home_more_highlight(False)
+                self.home_open_focused = True
+                self._set_home_open_highlight(True)
+                self._play_sfx("PS5_Change")
+                return
+            if self.home_open_focused:
+                self.home_open_focused = False
+                self._set_home_open_highlight(False)
+                self.home_carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+            prev = self.hsel
+            self.hsel = max(self.hsel - 1, 0)
+            self._refresh_home_selection(prev=prev)
             self._play_sfx("PS5_Change")
         elif self.tab == 1 and self.apps:
             self.asel = max(self.asel - 1, 0)
@@ -4947,6 +5572,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._scale_dropdown_move(3)  # jump down
             return
         if self.control_center_open:
+            if self.control_center_switch_open:
+                self._move_control_center_switch_choice(1)
+                return
             if self.control_center_power_open:
                 self._move_control_center_power_choice(1)
                 return
@@ -4975,6 +5603,25 @@ class ShellWindow(Gtk.ApplicationWindow):
             prev = self.gsel
             self.gsel = min(self.gsel + 1, len(self.games) - 1)
             self._refresh_selection(prev=prev)
+            self._play_sfx("PS5_Change")
+        elif self.tab == 4 and self.home_apps:
+            if self.home_open_focused and not self.home_more_focused:
+                self.home_open_focused = False
+                self._set_home_open_highlight(False)
+                self.home_more_focused = True
+                self._set_home_more_highlight(True)
+                self.home_carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+            if self.home_more_focused:
+                self.home_more_focused = False
+                self._set_home_more_highlight(False)
+                self.home_carousel.queue_draw()
+                self._play_sfx("PS5_Change")
+                return
+            prev = self.hsel
+            self.hsel = min(self.hsel + 1, len(self.home_apps) - 1)
+            self._refresh_home_selection(prev=prev)
             self._play_sfx("PS5_Change")
         elif self.tab == 1 and self.apps:
             self.asel = min(self.asel + 1, len(self.apps) - 1)
@@ -5007,6 +5654,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._commit_scale_dropdown()
             return
         if self.control_center_open:
+            if self.control_center_switch_open:
+                self._cc_switch_commit()
+                return
             if self.control_center_power_open:
                 self.control_center_power_buttons[
                     self.control_center_power_choice_idx].clicked()
@@ -5016,7 +5666,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         if self.tab_bar_focused:
             focused = self.tab_focus_idx
             if focused < len(self.TABS):
-                self._set_tab((0, 1)[focused])
+                self._set_tab(self.HEADER_TAB_IDS[focused])
             if focused == len(self.TABS) + 1:
                 self._set_tab(2)
             self._leave_tab_bar(commit=False)
@@ -5025,6 +5675,12 @@ class ShellWindow(Gtk.ApplicationWindow):
         if self.tab == 0 and self.games:
             self._play_sfx("PS5_Select")
             self._play_selected()
+        elif self.tab == 4 and self.home_apps:
+            if self.home_more_focused:
+                self._on_home_more_press(None, None)
+            else:
+                self._play_sfx("PS5_Select")
+                self._activate_home_selection()
         elif self.tab == 1 and self.apps:
             self._play_sfx("PS5_Select")
             self._launch_app()
@@ -5092,7 +5748,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         if self._dd_widget is not None:
             return
         self._play_sfx("PS5_Change")
-        order = (0, 1)
+        order = self.HEADER_TAB_IDS
         self._set_tab(order[(order.index(self.tab) + 1) % len(order)] if self.tab in order else 0)
 
     def _nav_prev_tab(self):
@@ -5100,7 +5756,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         if self._dd_widget is not None:
             return
         self._play_sfx("PS5_Change")
-        order = (0, 1)
+        order = self.HEADER_TAB_IDS
         self._set_tab(order[(order.index(self.tab) - 1) % len(order)] if self.tab in order else 0)
 
     def _nav_back(self):
@@ -5109,12 +5765,14 @@ class ShellWindow(Gtk.ApplicationWindow):
         settings categories pane -> games tab;
         games/apps tab -> no-op (stay)."""
         _log("Nav: Back (B/Esc)")
-        self._play_sfx("PS5_Change")
+        self._play_sfx("Cancel")
         if self._dd_widget is not None:
             self._close_scale_dropdown()
             return True
         if self.control_center_open:
-            if self.control_center_power_open:
+            if self.control_center_switch_open:
+                self._hide_switch_menu()
+            elif self.control_center_power_open:
                 self.control_center_power_card.hide()
                 self.control_center_power_card.set_no_show_all(True)
                 self.control_center_power_open = False
@@ -5126,6 +5784,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             return
         if self.tab == 3:
             self._set_tab(0)
+            return
+        if self.tab == 1:
+            self._set_tab(4)
             return
         if self.tab == 2:
             if self.settings_pane == 1:
@@ -5592,6 +6253,11 @@ class ShellWindow(Gtk.ApplicationWindow):
         # While an external game owns focus, its input stream is passed through
         # untouched. The DE keeps only the Guide button as a global action.
         owner = self._controller_owner
+        if self._bridge_down and not self._pad_bridge_active():
+            self._bridge_release_all()
+        if owner == "game" and self._pad_bridge_active():
+            self._bridge_button(code, value)
+            return
         if owner == "game" and not self.control_center_open:
             if self._game_input_probe_remaining > 0:
                 self._game_input_probe_remaining -= 1
@@ -5683,8 +6349,1145 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self._share_long_press_fired = False
                 self._share_press_started = None
 
+    # ---- Multi-app sessions: freeze, resume, Alt+Tab switcher ----
+
+    SESSION_FREEZE_DELAY = 1.5   # seconds in the background before freezing
+    _shell_layer_name = "overlay"
+    switcher_open = False
+    _switcher_window = None
+    _switcher_area = None
+    _switcher_items = []
+    _switcher_sel = 0
+    _switcher_kb = False
+    _switcher_timeout = None
+    _switcher_rects = []
+    _switcher_hat = 0
+    _session_signature = None
+    _home_fg_ts = 0.0
+
+    def _proc_table(self):
+        """pid -> (ppid, pgrp, session) for every process, from /proc."""
+        table = {}
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return table
+        for name in names:
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "rb") as handle:
+                    data = handle.read().decode("utf-8", "ignore")
+                rest = data[data.rindex(")") + 2:].split()
+                table[int(name)] = (int(rest[1]), int(rest[2]), int(rest[3]))
+            except (OSError, ValueError, IndexError):
+                continue
+        return table
+
+    def _record_process_ids(self, record):
+        """Every process belonging to a tracked app/game (never the shell)."""
+        table = self._proc_table()
+        if record.get("kind") == "game":
+            roots = set(self._find_game_processes_for(
+                record.get("appid"), record.get("name"),
+                record.get("pre_pids", set())))
+        else:
+            pgid = record.get("pgid")
+            roots = {pid for pid, (_pp, pg, sid) in table.items()
+                     if pgid is not None and (pg == pgid or sid == pgid)}
+        pids = set(roots)
+        grew = True
+        while grew:
+            grew = False
+            for pid, (ppid, _pg, _sid) in table.items():
+                if ppid in pids and pid not in pids:
+                    pids.add(pid)
+                    grew = True
+        # Never stop the shell itself or anything it runs inside of.
+        protected = {1, os.getpid()}
+        pid = os.getpid()
+        while pid in table and table[pid][0] > 1:
+            pid = table[pid][0]
+            protected.add(pid)
+        return pids - protected
+
+    def _freeze_record(self, record):
+        if record.get("frozen"):
+            return
+        pids = self._record_process_ids(record)
+        if not pids:
+            return
+        for pid in sorted(pids, reverse=True):
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except (ProcessLookupError, PermissionError):
+                pass
+            except OSError as exc:
+                _log(f"Could not freeze {pid}: {exc}")
+        record["frozen"] = True
+        record["frozen_pids"] = pids
+        _log(f"Froze {record.get('name')} ({len(pids)} process(es))")
+
+    def _thaw_record(self, record):
+        if not record.get("frozen"):
+            return
+        pids = set(record.get("frozen_pids") or ())
+        pids |= self._record_process_ids(record)
+        for pid in sorted(pids):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except (ProcessLookupError, PermissionError):
+                pass
+            except OSError as exc:
+                _log(f"Could not thaw {pid}: {exc}")
+        record["frozen"] = False
+        record["frozen_pids"] = set()
+        _log(f"Resumed {record.get('name')} ({len(pids)} process(es))")
+
+    def _thaw_all_records(self):
+        for record in list(self._opened_applications):
+            self._thaw_record(record)
+
+    def _de_is_foreground(self):
+        if self._shell_layer_shell:
+            return self._shell_layer_name in ("overlay", "top")
+        return self.is_active()
+
+    def _app_owns_screen(self):
+        """True while the user has deliberately put a tracked app/game in front.
+
+        Incidental DE focus events and old Home timers must not pull Home back
+        over it; only an explicit Home request (or the app exiting) may.
+        """
+        if self._user_requested_de_foreground or self.control_center_open:
+            return False
+        if self._front_record_id is None or self._de_is_foreground():
+            return False
+        return any(r.get("id") == self._front_record_id
+                   for r in self._opened_applications)
+
+    def _foreground_record(self):
+        """The tracked app/game currently in front, or None when Home is."""
+        if self._de_is_foreground() or not self._opened_applications:
+            return None
+        record = next((r for r in self._opened_applications
+                       if r.get("id") == self._front_record_id), None)
+        if record is not None:
+            return record
+        return max(self._opened_applications,
+                   key=lambda r: r.get("last_foreground",
+                                       r.get("opened_at", 0.0)))
+
+    def _session_reconcile(self):
+        """Keep the front item running and freeze everything behind it.
+
+        One declarative pass instead of freeze/resume calls scattered through
+        every launch, Home and focus path: whatever is in front is thawed,
+        anything else is frozen after it has been in the background a moment.
+        """
+        try:
+            records = list(self._opened_applications)
+            now = time.monotonic()
+            front = self._foreground_record()
+            if front is None:
+                self._home_fg_ts = now
+            # Only freeze/minimize what is behind once the compositor has
+            # confirmed the front window really is on top; otherwise a
+            # visible window could be frozen (and stop taking input).
+            safe = front is None or front.get("focus_ok", True)
+            for record in records:
+                if record is front:
+                    record["last_foreground"] = now
+                    record["bg_since"] = None
+                    if record.get("minimized"):
+                        self._focus_record_window(record)
+                    if record.get("frozen"):
+                        self._thaw_record(record)
+                    continue
+                if record.get("bg_since") is None:
+                    record["bg_since"] = now
+                if not safe:
+                    if record.get("frozen"):
+                        self._thaw_record(record)
+                    continue
+                # Everything not in front goes behind the DE (minimized) at
+                # once; the DE then sits between it and the front app.
+                if (not record.get("minimized") and
+                        self._launch_cover is None and
+                        now - record["bg_since"] >= 0.4):
+                    record["minimized"] = True
+                    self._wm_submit(self._minimize_record_window, record)
+                if (not record.get("frozen") and
+                        self._launch_cover is None and
+                        now - record["bg_since"] >= self.SESSION_FREEZE_DELAY):
+                    self._freeze_record(record)
+            self._sync_controller_ownership(front)
+            signature = tuple(r.get("id") for r in records)
+            if signature != self._session_signature:
+                self._session_signature = signature
+                self._update_home_app_info()
+        except Exception as exc:
+            _log(f"Session reconcile failed: {exc}")
+        return True
+
+    _layer_changed_at = 0.0
+
+    def _grab_pad_devices(self):
+        """Grab the controller for the shell without touching the owner."""
+        for dev in self._pad_devices:
+            try:
+                dev.grab()
+            except Exception:
+                pass   # already grabbed by us
+        self._gamepad_passthrough_active = False
+
+    def _sync_controller_ownership(self, front):
+        """Make controller routing match what is actually on screen.
+
+        Launch, Home, resume and focus paths each set the owner themselves and
+        could leave it out of step (input going to a hidden DE, or to nothing).
+        Every pass compares the layout with the routing and repairs a mismatch
+        once the layers have settled.
+        """
+        if (time.monotonic() - self._layer_changed_at < 1.0 or
+                not self._startup_hidden or self._launch_cover is not None):
+            return
+        if self.control_center_open:
+            owner, grabbed = "control_center", True
+        elif front is None:
+            owner, grabbed = "de", True
+        elif (front.get("id") == self._bridge_launch_id and
+              self._bridge_kbd is not None):
+            owner, grabbed = "game", True        # shell types keys into the app
+        else:
+            owner, grabbed = "game", False       # the app reads the pad itself
+        if owner != "game" and self._controller_owner != owner:
+            _log(f"Controller routing repaired: {self._controller_owner} -> {owner}")
+            self._set_controller_owner(owner)
+        if owner == "game":
+            if self._controller_owner != "game" or (
+                    not grabbed and not self._gamepad_passthrough_active):
+                _log("Controller routing repaired: handing it to the front app")
+                if grabbed:
+                    self._set_controller_owner("game")
+                else:
+                    self._ungrab_gamepad()
+            if grabbed and self._gamepad_passthrough_active:
+                self._grab_pad_devices()
+        elif self._gamepad_passthrough_active:
+            self._regrab_gamepad()
+
+    def _running_app_record(self, app):
+        key = app.get("desktop_id") or app.get("name")
+        for record in getattr(self, "_opened_applications", []):
+            if record.get("kind") == "app" and record.get("app_key") == key:
+                if self._opened_application_is_running(record):
+                    return record
+        return None
+
+    def _record_window_matchers(self, record):
+        if record.get("kind") == "game":
+            appid = record.get("appid")
+            return [f"app_id:steam_app_{appid}", f"title:{record.get('name')}"]
+        app = record.get("app") or {}
+        desktop_id = (app.get("desktop_id") or "")
+        if desktop_id.endswith(".desktop"):
+            desktop_id = desktop_id[:-8]
+        matchers = []
+        if desktop_id:
+            matchers.append(f"app_id:{desktop_id}")
+        if record.get("name"):
+            matchers.append(f"title:{record['name']}")
+        return matchers
+
+    # Window-manager operations run on one worker thread, in order, so a
+    # slow wlrctl call never stalls the UI and a minimize can never overtake
+    # the focus that was requested before it.
+    _wm_queue = None
+
+    _io_queue = None
+
+    def _io_submit(self, func, *args):
+        """Run blocking work (pactl, D-Bus, /proc) off the UI thread, in order."""
+        if self._io_queue is None:
+            import queue
+            self._io_queue = queue.Queue()
+            threading.Thread(target=self._io_worker, name="io-ops",
+                             daemon=True).start()
+        self._io_queue.put((func, args))
+
+    def _io_worker(self):
+        while True:
+            func, args = self._io_queue.get()
+            try:
+                func(*args)
+            except Exception as exc:
+                _log(f"Background task failed: {exc}")
+
+    def _wm_submit(self, func, *args):
+        if self._wm_queue is None:
+            import queue
+            self._wm_queue = queue.Queue()
+            threading.Thread(target=self._wm_worker, name="wm-ops",
+                             daemon=True).start()
+        self._wm_queue.put((func, args))
+
+    def _wm_worker(self):
+        while True:
+            func, args = self._wm_queue.get()
+            try:
+                func(*args)
+            except Exception as exc:
+                _log(f"Window operation failed: {exc}")
+
+    def _record_name_tokens(self, record):
+        """Every name a record's window might report as its app_id."""
+        names = set()
+        if record.get("kind") == "game":
+            names.add(f"steam_app_{record.get('appid')}")
+            return names
+        app = record.get("app") or {}
+        desktop_id = (app.get("desktop_id") or "")
+        if desktop_id.endswith(".desktop"):
+            desktop_id = desktop_id[:-8]
+        try:
+            exe = os.path.basename(shlex.split(app.get("exec", "") or "x")[0])
+        except ValueError:
+            exe = ""
+        for token in (desktop_id, desktop_id.rsplit(".", 1)[-1],
+                      record.get("name", ""), exe):
+            if token:
+                names.add(token.lower())
+        command = record.get("command") or ""
+        m = re.search(r"--command=(\S+)", command)
+        if m:
+            names.add(m.group(1).lower())
+        m = re.search(r"flatpak run\b.*?\s([A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+)(?:\s|$)",
+                      command)
+        if m:
+            names.add(m.group(1).lower())
+        return names
+
+    def _match_toplevels(self, entries, record):
+        names = self._record_name_tokens(record)
+        hits = [e for e in entries
+                if e["app_id"] and e["app_id"].lower() in names]
+        if hits:
+            return hits
+        hint = (record.get("name") or "").lower()
+        if hint:
+            hits = [e for e in entries if hint in e["title"].lower()]
+        if record.get("kind") == "game" and not hits:
+            hits = [e for e in entries
+                    if hint and hint in e["title"].lower()]
+        return hits
+
+    def _window_action(self, action, record):
+        """Minimize or focus a record's window. True when it was done (focus: verified)."""
+        client = _WaylandToplevels()
+        try:
+            client.open()
+            hits = self._match_toplevels(list(client.toplevels.values()), record)
+            if not hits:
+                _log(f"No window matched {record.get('name')} (looked for "
+                     f"{sorted(self._record_name_tokens(record))}); open "
+                     f"windows: {[(e['app_id'], e['title']) for e in client.toplevels.values()]}")
+                return False
+            if action == "minimize":
+                for entry in hits:
+                    if 1 not in entry["state"]:
+                        client.request(entry["id"], client.OP_SET_MINIMIZED)
+                client.roundtrip()
+                return True
+            target = hits[0]
+            client.request(target["id"], client.OP_UNSET_MINIMIZED)
+            if client.seat_id is not None:
+                client.request(target["id"], client.OP_ACTIVATE, client.seat_id)
+            client.roundtrip()
+            client.roundtrip()
+            entry = client.toplevels.get(target["id"], target)
+            ok = 2 in entry["state"] and 1 not in entry["state"]
+            _log(f"Window focus {record.get('name')}: "
+                 f"{'verified' if ok else 'not confirmed'} "
+                 f"({target['app_id']} / {target['title']})")
+            return ok
+        except Exception as exc:
+            _log(f"Window protocol {action} failed: {exc}")
+            return self._wlrctl_fallback(action, record)
+        finally:
+            client.close()
+
+    def _wlrctl_fallback(self, action, record):
+        wlrctl = shutil.which("wlrctl")
+        if not wlrctl:
+            if not getattr(self, "_wlrctl_missing_logged", False):
+                self._wlrctl_missing_logged = True
+                _log("Compositor window control unavailable (no "
+                     "foreign-toplevel protocol, no wlrctl).")
+            return False
+        for token in sorted(self._record_name_tokens(record)):
+            matcher = f"app_id:{token}"
+            try:
+                if subprocess.run([wlrctl, "toplevel", "find", matcher],
+                                  capture_output=True, timeout=2).returncode:
+                    continue
+                if action == "focus":
+                    subprocess.run([wlrctl, "toplevel", "unminimize", matcher],
+                                   capture_output=True, timeout=2)
+                subprocess.run([wlrctl, "toplevel", action, matcher],
+                               capture_output=True, timeout=2)
+                return action == "minimize"   # focus cannot be verified here
+            except Exception as exc:
+                _log(f"wlrctl {action} failed: {exc}")
+                return False
+        return False
+
+    def _minimize_record_window(self, record):
+        if (record.get("id") == self._front_record_id
+                and not self._de_is_foreground()):
+            return      # never hide the window the user is looking at
+        self._window_action("minimize", record)
+
+    def _focus_record_window(self, record, *_ignored):
+        """Raise (and un-minimize) one tracked window; runs off the UI thread."""
+        record["minimized"] = False
+        record["focus_ok"] = False       # until the compositor confirms it
+        self._wm_submit(self._focus_record_window_blocking, record)
+        return False
+
+    def _focus_record_window_blocking(self, record):
+        if self._window_action("focus", record):
+            record["focus_ok"] = True
+            return
+        command = record.get("command") or ""
+        if record.get("kind") == "app" and "flatpak run" in command:
+            # Flatpak apps are single-instance: running them again just
+            # raises the existing window.
+            try:
+                subprocess.Popen(
+                    command, shell=True, env=_gpu_offload_env(),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+                _log(f"Raised {record.get('name')} by re-running its launcher")
+                return
+            except Exception as exc:
+                _log(f"Could not raise {record.get('name')}: {exc}")
+        if record.get("kind") != "game":   # games already got their own nudge
+            self._send_labwc_previous_window_immediate()
+
+    def _resume_app_record(self, record):
+        """Bring a running (possibly frozen) app back to the front."""
+        _log(f"Resume app: {record.get('name')}")
+        self._cancel_home_foreground_enforcement()
+        de_was_foreground = self._de_is_foreground()
+        self._close_switcher(restore=False)
+        self._active_game_appid = None
+        self._active_game_name = ""
+        self._game_session_active = False
+        self._active_external_app = True
+        self._active_external_launch_id = record["id"]
+        self._front_record_id = record["id"]
+        self._launch_game_seen_at = None
+        self._game_handoff_confirmed = False
+        if self._focus_restore_timer is not None:
+            try:
+                GLib.source_remove(self._focus_restore_timer)
+            except Exception:
+                pass
+            self._focus_restore_timer = None
+        self._user_requested_de_foreground = False
+        record["last_foreground"] = time.monotonic()
+        record["focus_ok"] = False
+        self._pause_music()
+        use_bridge = bool(record.get("bridge") and self._bridge_keyboard_ready())
+        self._bridge_launch_id = record["id"] if use_bridge else None
+        if use_bridge:
+            self._set_controller_owner("game")
+            self._bridge_release_all()
+        else:
+            self._ungrab_gamepad()
+        if de_was_foreground:
+            remap_shell = bool(self._shell_layer_shell and self.get_mapped())
+            if remap_shell:
+                self.hide()
+            self.set_accept_focus(False)
+            self._set_shell_layer("bottom")
+            self.set_keep_above(False)
+            if remap_shell:
+                self.show()
+            elif not self._shell_layer_shell:
+                self.iconify()
+        self._session_reconcile()      # thaws it before it is asked to focus
+        GLib.timeout_add(150, self._focus_record_window, record)
+        if record.get("app") is not None:
+            self._schedule_promote(name=record.get("name"), app=record["app"])
+        self._update_play_button_label()
+
+    def _resume_record(self, record):
+        if record.get("kind") == "game":
+            self._close_switcher(restore=False)
+            record["focus_ok"] = False
+            self._resume_game_record(record.get("appid"), record.get("name"))
+            self._bridge_launch_id = None
+            self._ungrab_gamepad()
+            self._session_reconcile()
+            self._resume_background_audio()
+        else:
+            self._resume_app_record(record)
+
+    # ---- App switcher: Control Center sub-menu (Alt+Tab opens it too) ----
+
+    control_center_switch_open = False
+    _front_record_id = None
+    control_center_switch_card = None
+    control_center_switch_box = None
+    control_center_switch_buttons = []
+    control_center_switch_choice_idx = 0
+    _switch_items = []
+
+    def _switcher_items_now(self):
+        records = self._refresh_opened_applications()
+        front = self._foreground_record()
+        now = time.monotonic()
+        items = [{"kind": "home", "name": "Home",
+                  "ts": now if front is None else self._home_fg_ts}]
+        for record in records:
+            items.append({
+                "kind": record.get("kind", "app"), "name": record.get("name", ""),
+                "record": record,
+                "ts": now if record is front else record.get(
+                    "last_foreground", record.get("opened_at", 0.0))})
+        items.sort(key=lambda item: -item["ts"])
+        return items
+
+    def _cc_switcher_cell_index(self):
+        for index, item in enumerate(self.control_center_items):
+            if item["name"] == "App Switcher":
+                return index
+        return None
+
+    @staticmethod
+    def _draw_switcher_icon(height):
+        """Two overlapping windows, in the same white line style as the other icons."""
+        height = max(8, int(height))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, height, height)
+        cr = cairo.Context(surface)
+        line = height * 0.075
+        cr.set_line_width(line)
+        cr.set_source_rgba(1, 1, 1, 1)
+        corner = height * 0.1
+        side = height * 0.52
+        for (x, y, fill) in ((height * 0.32, height * 0.14, False),
+                             (height * 0.16, height * 0.34, True)):
+            ShellWindow._rounded_rect_path(cr, x, y, side, side * 0.8, corner)
+            if fill:
+                cr.set_source_rgba(0, 0, 0, 0.0)
+                cr.set_operator(cairo.OPERATOR_CLEAR)
+                cr.fill_preserve()
+                cr.set_operator(cairo.OPERATOR_OVER)
+                cr.set_source_rgba(1, 1, 1, 1)
+            cr.stroke()
+        surface.flush()
+        return Gdk.pixbuf_get_from_surface(surface, 0, 0, height, height)
+
+    def _rebuild_switch_menu(self, items):
+        box = self.control_center_switch_box
+        for child in box.get_children():
+            box.remove(child)
+        self.control_center_switch_buttons = []
+        kinds = {"home": "Home", "game": "Game", "app": "App"}
+        for index, item in enumerate(items):
+            marker = "●  " if index == 0 else "    "
+            button = Gtk.Button(label=f"{marker}{item['name']}   ·   {kinds.get(item['kind'], '')}")
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.set_size_request(-1, self._sh_pct(4.8))
+            button.set_can_focus(True)
+            child = button.get_child()
+            if child is not None:
+                child.set_halign(Gtk.Align.START)
+                child.set_ellipsize(Pango.EllipsizeMode.END)
+                child.set_max_width_chars(34)
+            button.connect("clicked", self._on_cc_switch_choice, index)
+            self.control_center_switch_buttons.append(button)
+            box.pack_start(button, False, False, 0)
+
+    def _show_control_center_switch_menu(self, step=1):
+        if self.control_center_switch_card is None:
+            return False
+        items = self._switcher_items_now()
+        if len(items) < 2:
+            self._show_toast("No other apps or games are open")
+            return False
+        if self.control_center_power_open:
+            self.control_center_power_card.hide()
+            self.control_center_power_card.set_no_show_all(True)
+            self.control_center_power_open = False
+        self._switch_items = items
+        self._switch_kind = "apps"
+        cell = self._cc_switcher_cell_index() or 0
+        w = self._sw_pct(20)
+        self.control_center_switch_card.set_margin_start(max(0,
+            self._sw_pct((100 - CC_CELL_PCT * len(self.control_center_items)) / 2)
+            + self._sw_pct(CC_CELL_PCT) * cell
+            + self._sw_pct(CC_CELL_PCT / 2) - w // 2))
+        self._rebuild_switch_menu(items)
+        self.control_center_switch_choice_idx = 1 if step > 0 else len(items) - 1
+        card = self.control_center_switch_card
+        card.set_no_show_all(False)
+        card.show_all()
+        card.set_no_show_all(True)
+        self.control_center_switch_open = True
+        self._update_control_center_switch_focus()
+        return True
+
+    def _update_control_center_switch_focus(self):
+        for index, button in enumerate(self.control_center_switch_buttons):
+            if index == self.control_center_switch_choice_idx:
+                button.override_background_color(
+                    Gtk.StateFlags.NORMAL, Gdk.RGBA(0.27, 0.39, 0.62, 1))
+                button.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1, 1, 1, 1))
+            else:
+                button.override_background_color(
+                    Gtk.StateFlags.NORMAL, Gdk.RGBA(0.10, 0.12, 0.16, 0.98))
+                button.override_color(
+                    Gtk.StateFlags.NORMAL, Gdk.RGBA(0.78, 0.81, 0.87, 1))
+
+    def _move_control_center_switch_choice(self, delta):
+        if not self.control_center_switch_buttons:
+            return
+        self.control_center_switch_choice_idx = (
+            self.control_center_switch_choice_idx + delta
+        ) % len(self.control_center_switch_buttons)
+        self._update_control_center_switch_focus()
+        self._play_sfx("PS5_Change")
+        self._switcher_touch()
+
+    def _hide_switch_menu(self):
+        was_open = self.control_center_switch_open
+        self.control_center_switch_open = False
+        if self.control_center_switch_card is not None:
+            self.control_center_switch_card.hide()
+            self.control_center_switch_card.set_no_show_all(True)
+        if self._switcher_timeout is not None:
+            try:
+                GLib.source_remove(self._switcher_timeout)
+            except Exception:
+                pass
+            self._switcher_timeout = None
+        if self._switcher_kb:
+            self._switcher_kb = False
+            win = getattr(self, "control_center_window", None)
+            if win is not None:
+                try:
+                    GtkLayerShell.set_keyboard_mode(
+                        win, GtkLayerShell.KeyboardMode.NONE)
+                except Exception:
+                    pass
+        return was_open
+
+    def _close_switcher(self, restore=True):
+        """Kept for the resume paths: closes the sub-menu if it is open."""
+        self._hide_switch_menu()
+
+    def _on_cc_switch_choice(self, _button, index):
+        items = self._switch_items
+        if not (0 <= index < len(items)):
+            return
+        if self._switch_kind == "music":
+            self._run_music_action(items[index])
+            return
+        item, current = items[index], items[0]
+        record = item.get("record")
+        self._hide_switch_menu()
+        if item is current:
+            self._close_control_center()
+            return
+        _log(f"App switcher selected: {item['name']}")
+        self._close_control_center(
+            return_to_game=False, preserve_underlay=True, play_sound=False)
+        if record is None:
+            self._bring_de_home(controller_already_owns_gamepad=True)
+            self._update_play_button_label()
+        else:
+            self._resume_record(record)
+
+    # ---- Spotify: Control Center Music sub-menu (MPRIS, no Spotify window) ----
+
+    _MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
+    _music_menu_timer = None
+    _spotify_launching = False
+
+    def _mpris_bus(self):
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def _mpris_name(self):
+        try:
+            res = self._mpris_bus().call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "ListNames", None,
+                GLib.VariantType("(as)"), Gio.DBusCallFlags.NONE, 300, None)
+            for name in res.unpack()[0]:
+                if (name.startswith("org.mpris.MediaPlayer2.")
+                        and "spotify" in name.lower()):
+                    return name
+        except Exception:
+            pass
+        return None
+
+    def _mpris_state(self, name):
+        try:
+            res = self._mpris_bus().call_sync(
+                name, "/org/mpris/MediaPlayer2",
+                "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", (self._MPRIS_PLAYER,)),
+                GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 500, None)
+            return res.unpack()[0]
+        except Exception:
+            return None
+
+    def _mpris_call(self, name, method, params=None):
+        try:
+            self._mpris_bus().call_sync(
+                name, "/org/mpris/MediaPlayer2", self._MPRIS_PLAYER, method,
+                params, None, Gio.DBusCallFlags.NONE, 800, None)
+        except Exception as exc:
+            _log(f"Spotify {method} failed: {exc}")
+
+    def _mpris_set(self, name, prop, signature, value):
+        try:
+            self._mpris_bus().call_sync(
+                name, "/org/mpris/MediaPlayer2",
+                "org.freedesktop.DBus.Properties", "Set",
+                GLib.Variant("(ssv)", (self._MPRIS_PLAYER, prop,
+                                       GLib.Variant(signature, value))),
+                None, Gio.DBusCallFlags.NONE, 800, None)
+        except Exception as exc:
+            _log(f"Spotify set {prop} failed: {exc}")
+
+    def _spotify_header(self, name, state):
+        if self._spotify_launching:
+            return "Starting Spotify…"
+        if name is None or state is None:
+            return "Spotify is not running"
+        meta = state.get("Metadata") or {}
+        title = meta.get("xesam:title") or ""
+        artist = ", ".join(meta.get("xesam:artist") or [])
+        if not title:
+            return "Spotify — nothing playing"
+        return f"{title}\n{artist}" if artist else title
+
+    def _music_menu_items(self):
+        name = self._mpris_name()
+        state = self._mpris_state(name) if name else None
+        items = []
+        if name is None or state is None:
+            items.append({"kind": "action", "name": "Start Spotify",
+                          "action": self._spotify_start, "main": True})
+        else:
+            playing = state.get("PlaybackStatus") == "Playing"
+            loop = state.get("LoopStatus", "None")
+            vol = state.get("Volume")
+            shuffle = bool(state.get("Shuffle"))
+            def call(method, params=None):
+                return lambda: self._mpris_call(name, method, params)
+            def set_loop():
+                nxt = {"None": "Playlist", "Playlist": "Track",
+                       "Track": "None"}.get(loop, "None")
+                self._mpris_set(name, "LoopStatus", "s", nxt)
+            def set_vol(delta):
+                cur = vol if isinstance(vol, float) else 0.5
+                self._mpris_set(name, "Volume", "d",
+                                max(0.0, min(1.0, cur + delta)))
+            items += [
+                {"kind": "action", "name": "Pause" if playing else "Play",
+                 "action": call("PlayPause")},
+                {"kind": "action", "name": "Next track", "action": call("Next")},
+                {"kind": "action", "name": "Previous track",
+                 "action": call("Previous")},
+                {"kind": "action",
+                 "name": f"Shuffle: {'On' if shuffle else 'Off'}",
+                 "action": lambda: self._mpris_set(
+                     name, "Shuffle", "b", not shuffle)},
+                {"kind": "action", "name": f"Repeat: {loop}",
+                 "action": set_loop},
+                {"kind": "action", "name": "Seek +10s",
+                 "action": call("Seek", GLib.Variant("(x)", (10_000_000,)))},
+                {"kind": "action", "name": "Seek −10s",
+                 "action": call("Seek", GLib.Variant("(x)", (-10_000_000,)))},
+                {"kind": "action", "name": "Volume +",
+                 "action": lambda: set_vol(0.1)},
+                {"kind": "action", "name": "Volume −",
+                 "action": lambda: set_vol(-0.1)},
+            ]
+        items.append({"kind": "action",
+                      "name": "Menu music: " + ("Off" if self._music_paused
+                                                 else "On"),
+                      "action": self._toggle_menu_music, "main": True})
+        return items, self._spotify_header(name, state)
+
+    def _toggle_menu_music(self):
+        if self._music_paused:
+            self._resume_music()
+        else:
+            self._pause_music()
+
+    def _spotify_start(self):
+        if self._spotify_launching:
+            return
+        if shutil.which("spotify"):
+            cmd = ["spotify"]
+        elif shutil.which("flatpak"):
+            cmd = ["flatpak", "run", "com.spotify.Client"]
+        else:
+            self._show_toast("Spotify is not installed")
+            return
+        try:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception as exc:
+            _log(f"Spotify launch failed: {exc}")
+            self._show_toast("Could not start Spotify")
+            return
+        self._spotify_launching = True
+        GLib.timeout_add(700, self._spotify_wait, 0)
+
+    def _spotify_wait(self, tries):
+        self._io_submit(self._spotify_wait_worker, tries)
+        return False
+
+    def _spotify_wait_worker(self, tries):
+        """Hide Spotify's window as soon as it is up; the DE is the UI."""
+        fake = {"kind": "app", "name": "Spotify",
+                "app": {"desktop_id": "com.spotify.Client", "exec": "spotify"}}
+        self._window_action("minimize", fake)
+        done = self._mpris_name() is not None or tries >= 40
+        GLib.idle_add(self._spotify_wait_done, tries, done)
+
+    def _spotify_wait_done(self, tries, done):
+        if done:
+            self._spotify_launching = False
+            self._music_request_refresh()
+        else:
+            GLib.timeout_add(700, self._spotify_wait, tries + 1)
+        return False
+
+    _switch_kind = "apps"
+    _music_header = None
+
+    def _show_control_center_music_menu(self):
+        if self.control_center_switch_card is None:
+            return False
+        if self.control_center_power_open:
+            self.control_center_power_card.hide()
+            self.control_center_power_card.set_no_show_all(True)
+            self.control_center_power_open = False
+        count = max(1, len(self.control_center_items))
+        index = next((i for i, it in enumerate(self.control_center_items)
+                      if it["name"] == "Music"), 0)
+        width = self._sw_pct(20)
+        self.control_center_switch_card.set_margin_start(max(0,
+            self._sw_pct((100 - CC_CELL_PCT * count) / 2)
+            + self._sw_pct(CC_CELL_PCT) * index
+            + self._sw_pct(CC_CELL_PCT / 2) - width // 2))
+        self._switch_kind = "music"
+        self.control_center_switch_choice_idx = 0
+        self._refresh_music_menu([], "Spotify…")
+        self._music_request_refresh()
+        card = self.control_center_switch_card
+        card.set_no_show_all(False)
+        card.show_all()
+        card.set_no_show_all(True)
+        self.control_center_switch_open = True
+        self._update_control_center_switch_focus()
+        if self._music_menu_timer is None:
+            self._music_menu_timer = GLib.timeout_add(
+                1000, self._music_menu_tick)
+        return True
+
+    def _music_request_refresh(self):
+        if self.control_center_switch_open and self._switch_kind == "music":
+            self._io_submit(self._music_refresh_worker)
+
+    def _music_refresh_worker(self):
+        items, header = self._music_menu_items()
+        GLib.idle_add(self._music_apply, items, header)
+
+    def _music_apply(self, items, header):
+        if self.control_center_switch_open and self._switch_kind == "music":
+            self._refresh_music_menu(items, header)
+        return False
+
+    def _refresh_music_menu(self, items, header):
+        box = self.control_center_switch_box
+        for child in box.get_children():
+            box.remove(child)
+        label = Gtk.Label(label=header)
+        label.set_xalign(0)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(34)
+        label.set_margin_start(12)
+        label.set_margin_top(10)
+        label.set_margin_bottom(8)
+        label.override_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(1, 1, 1, 1))
+        box.pack_start(label, False, False, 0)
+        self._music_header = label
+        self.control_center_switch_buttons = []
+        for index, item in enumerate(items):
+            button = Gtk.Button(label=item["name"])
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.set_size_request(-1, self._sh_pct(4.8))
+            child = button.get_child()
+            if child is not None:
+                child.set_halign(Gtk.Align.START)
+            button.connect("clicked", self._on_cc_switch_choice, index)
+            self.control_center_switch_buttons.append(button)
+            box.pack_start(button, False, False, 0)
+        self._switch_items = items
+        self.control_center_switch_choice_idx = max(0, min(
+            self.control_center_switch_choice_idx, len(items) - 1))
+        box.show_all()
+        self._update_control_center_switch_focus()
+
+    def _music_menu_tick(self):
+        if not (self.control_center_switch_open
+                and self._switch_kind == "music"):
+            self._music_menu_timer = None
+            return False
+        if not self._spotify_launching:
+            self._io_submit(self._music_header_worker)
+        return True
+
+    def _music_header_worker(self):
+        name = self._mpris_name()
+        state = self._mpris_state(name) if name else None
+        GLib.idle_add(self._music_set_header,
+                      self._spotify_header(name, state))
+
+    def _music_set_header(self, text):
+        if (self._music_header is not None and self.control_center_switch_open
+                and self._switch_kind == "music"):
+            self._music_header.set_text(text)
+        return False
+
+    def _run_music_action(self, item):
+        if item.get("main"):
+            try:
+                item["action"]()
+            except Exception as exc:
+                _log(f"Music action failed: {exc}")
+        else:
+            self._io_submit(item["action"])
+        GLib.timeout_add(250, self._music_after_action)
+
+    def _music_after_action(self):
+        self._music_request_refresh()
+        return False
+
+    def _cc_switch_commit(self):
+        if self.control_center_switch_open:
+            self._on_cc_switch_choice(
+                None, self.control_center_switch_choice_idx)
+
+    def _switcher_trigger(self, step, keyboard=True):
+        """Alt+Tab (step=1) / Shift+Alt+Tab (step=-1): open the App Switcher menu."""
+        if not self._startup_hidden:
+            return False
+        if self.control_center_open and self.control_center_switch_open:
+            self._move_control_center_switch_choice(step)
+            return False
+        if not self.control_center_open:
+            if len(self._switcher_items_now()) < 2:
+                return False
+            self._toggle_control_center()
+        if not self.control_center_open:
+            return False
+        cell = self._cc_switcher_cell_index()
+        if cell is None:
+            return False
+        self.control_center_selected = cell
+        self._update_control_center_selection()
+        if not self._show_control_center_switch_menu(step):
+            return False
+        if keyboard and self.control_center_window is not None:
+            self._switcher_kb = True
+            self.control_center_window.set_accept_focus(True)
+            GtkLayerShell.set_keyboard_mode(
+                self.control_center_window,
+                getattr(GtkLayerShell.KeyboardMode, "EXCLUSIVE",
+                        GtkLayerShell.KeyboardMode.ON_DEMAND))
+            self._switcher_touch()
+        return False
+
+    def _switcher_touch(self):
+        """Fail-safe: a keyboard-opened menu commits itself if Alt-release is missed."""
+        if self._switcher_timeout is not None:
+            try:
+                GLib.source_remove(self._switcher_timeout)
+            except Exception:
+                pass
+            self._switcher_timeout = None
+        if self.control_center_switch_open and self._switcher_kb:
+            self._switcher_timeout = GLib.timeout_add(
+                2500, self._switcher_auto_commit)
+
+    def _switcher_auto_commit(self):
+        self._switcher_timeout = None
+        self._cc_switch_commit()
+        return False
+
+    def _on_cc_key_press(self, _widget, event):
+        if not self.control_center_switch_open:
+            return False
+        name = Gdk.keyval_name(event.keyval) or ""
+        if name in ("Tab", "ISO_Left_Tab"):
+            shifted = name == "ISO_Left_Tab" or bool(
+                event.state & Gdk.ModifierType.SHIFT_MASK)
+            self._move_control_center_switch_choice(-1 if shifted else 1)
+            return True
+        return False
+
+    def _on_cc_key_release(self, _widget, event):
+        name = Gdk.keyval_name(event.keyval) or ""
+        if (self._switcher_kb and self.control_center_switch_open and
+                name in ("Alt_L", "Alt_R", "Meta_L", "Meta_R")):
+            self._cc_switch_commit()
+            return True
+        return False
+
+    # ---- Controller -> keyboard bridge (Red in TV mode) ----
+
+    def _bridge_key_map(self):
+        """evdev button code -> keyboard key, matching Red's TV-mode shortcuts."""
+        if getattr(self, "_bridge_buttons", None) is None:
+            def c(name):
+                return getattr(ecodes, name, None)
+            pairs = [
+                ("BTN_SOUTH", "KEY_ENTER"), ("BTN_EAST", "KEY_ESC"),
+                ("BTN_TL", "KEY_F4"), ("BTN_TR", "KEY_F5"),
+                ("BTN_TL2", "KEY_F2"), ("BTN_TR2", "KEY_F3"),
+                ("BTN_SELECT", "KEY_MINUS"), ("BTN_START", "KEY_EQUAL"),
+                ("BTN_THUMBL", "KEY_M"),
+                ("BTN_DPAD_UP", "KEY_UP"), ("BTN_DPAD_DOWN", "KEY_DOWN"),
+                ("BTN_DPAD_LEFT", "KEY_LEFT"), ("BTN_DPAD_RIGHT", "KEY_RIGHT"),
+            ]
+            self._bridge_buttons = {c(b): c(k) for b, k in pairs
+                                    if c(b) is not None and c(k) is not None}
+        return self._bridge_buttons
+
+    def _bridge_keyboard_ready(self):
+        """Create the virtual keyboard (once); False if uinput is unavailable."""
+        if not HAVE_EVDEV:
+            return False
+        if self._bridge_kbd is not None:
+            return True
+        try:
+            keys = sorted(set(self._bridge_key_map().values()) |
+                          {ecodes.KEY_UP, ecodes.KEY_DOWN,
+                           ecodes.KEY_LEFT, ecodes.KEY_RIGHT,
+                           ecodes.KEY_F2, ecodes.KEY_F3})
+            self._bridge_kbd = evdev.UInput(
+                name="console-de-controller-keyboard",
+                bustype=ecodes.BUS_USB,
+                events={ecodes.EV_KEY: keys})
+            _log("Controller->keyboard bridge ready")
+            return True
+        except Exception as exc:
+            _log(f"Controller->keyboard bridge unavailable: {exc}")
+            self._bridge_kbd = None
+            return False
+
+    def _pad_bridge_active(self):
+        launch_id = self._bridge_launch_id
+        return bool(
+            launch_id is not None and self._bridge_kbd is not None and
+            launch_id == self._active_external_launch_id and
+            launch_id not in self._finished_external_ids and
+            self._controller_owner == "game" and
+            not self.control_center_open)
+
+    def _bridge_write(self, key, value):
+        try:
+            self._bridge_kbd.write(ecodes.EV_KEY, key, value)
+            self._bridge_kbd.syn()
+        except Exception as exc:
+            _log(f"Controller->keyboard write failed: {exc}")
+
+    def _bridge_set(self, source, key):
+        """Hold `key` for `source` (or release it when key is None)."""
+        held = self._bridge_down.get(source)
+        if held == key:
+            return
+        if held is not None:
+            del self._bridge_down[source]
+            if held not in self._bridge_down.values():
+                self._bridge_write(held, 0)
+        if key is not None:
+            self._bridge_down[source] = key
+            if list(self._bridge_down.values()).count(key) == 1:
+                self._bridge_write(key, 1)
+
+    def _bridge_release_all(self):
+        for source in list(self._bridge_down):
+            self._bridge_set(source, None)
+
+    def _bridge_button(self, code, value):
+        key = self._bridge_key_map().get(code)
+        if key is None or value == 2:   # 2 = evdev auto-repeat; the app repeats itself
+            return
+        if value == 1:
+            if key in (ecodes.KEY_UP, ecodes.KEY_DOWN,
+                       ecodes.KEY_LEFT, ecodes.KEY_RIGHT):
+                self._play_sfx("PS5_Change")
+            elif key == ecodes.KEY_ESC:
+                self._play_sfx("Cancel")
+            else:
+                self._play_sfx("PS5_Select")
+        self._bridge_set(("b", code), key if value else None)
+
+    def _bridge_axis_fraction(self, code, value, centered):
+        try:
+            info = self._pad_dev.absinfo(code)
+            lo, hi = info.min, info.max
+        except Exception:
+            lo, hi = (-32768, 32767) if centered else (0, 255)
+        if hi <= lo:
+            return 0.0
+        if centered:
+            return (value - (lo + hi) / 2.0) / ((hi - lo) / 2.0)
+        return (value - lo) / float(hi - lo)
+
+    def _bridge_abs(self, code, value):
+        def a(name):
+            return getattr(ecodes, name, None)
+        if code == a("ABS_HAT0X"):
+            self._bridge_set(("hat", "x"), ecodes.KEY_RIGHT if value > 0 else
+                             ecodes.KEY_LEFT if value < 0 else None)
+        elif code == a("ABS_HAT0Y"):
+            self._bridge_set(("hat", "y"), ecodes.KEY_DOWN if value > 0 else
+                             ecodes.KEY_UP if value < 0 else None)
+        elif code in (a("ABS_X"), a("ABS_Y")):
+            f = self._bridge_axis_fraction(code, value, True)
+            if code == a("ABS_X"):
+                key = (ecodes.KEY_RIGHT if f > 0.5 else
+                       ecodes.KEY_LEFT if f < -0.5 else None)
+            else:
+                key = (ecodes.KEY_DOWN if f > 0.5 else
+                       ecodes.KEY_UP if f < -0.5 else None)
+            self._bridge_set(("stick", code), key)
+        elif code in (a("ABS_Z"), a("ABS_RZ"), a("ABS_BRAKE"), a("ABS_GAS")):
+            f = self._bridge_axis_fraction(code, value, False)
+            left = code in (a("ABS_Z"), a("ABS_BRAKE"))
+            key = ecodes.KEY_F2 if left else ecodes.KEY_F3
+            self._bridge_set(("trigger", code), key if f > 0.5 else None)
+
     def _handle_pad_abs(self, code, value):
         if not self._startup_hidden:
+            return
+        if self._bridge_down and not self._pad_bridge_active():
+            self._bridge_release_all()
+        if self._controller_owner == "game" and self._pad_bridge_active():
+            self._bridge_abs(code, value)
             return
         if self._controller_owner == "game" and not self.control_center_open:
             if self._game_input_probe_remaining > 0:
@@ -5928,6 +7731,473 @@ class ShellWindow(Gtk.ApplicationWindow):
             return float(third_selection_offset)
         return float(third_selection_offset + (index - 2) * self._car_stride)
 
+    # ---- Apps tab: carousel of recent apps + Apps Library tile ----
+
+    HOME_APP_LIMIT = 7  # apps in the carousel; the Apps Library tile is the 8th
+
+    def _header_index_for_tab(self, tab_id):
+        """Header position that represents a page (Settings/All Games have no tab)."""
+        if tab_id == 2:
+            return len(self.TABS) + 1   # the Settings icon
+        if tab_id == 3:
+            return 0                    # All Games sits under Games
+        if tab_id == 1:
+            return self.HEADER_TAB_IDS.index(4)  # All Apps sits under Apps
+        return self.HEADER_TAB_IDS.index(tab_id)
+
+    def _init_home_apps(self):
+        """State for the Apps tab (separate from the All Apps grid)."""
+        self._apps_library_tile = {
+            "name": "Apps Library", "library": True, "icon": None,
+            "exec": "", "desktop_id": None,
+        }
+        self.hsel = 0
+        self.home_open_focused = False
+        self.home_more_focused = False
+        self._all_apps_from_library = False
+        self._home_pixbufs = {}        # desktop_id -> icon pixbuf
+        self._home_library_pb = None
+        self._h_animating = False
+        self._h_anim_id = None
+        self._h_clock = None
+        self._h_progress = 0.0
+        self._h_duration = 0.26
+        self._h_g_from = []
+        self._h_offset_from = 0.0
+        self._h_offset_to = 0.0
+        self._h_offset_current = 0.0
+        self.home_apps = self._build_home_apps()
+        self._load_home_pixbufs()
+
+    @staticmethod
+    def _home_app_order_file():
+        return os.path.expanduser("~/.config/console-de/app_order")
+
+    def _build_home_apps(self):
+        """Most recently opened apps first (saved order), then fill alphabetically."""
+        unclaimed = {a["desktop_id"]: a for a in self.apps}
+        ordered = []
+        try:
+            with open(self._home_app_order_file(), "r") as order_file:
+                for line in order_file:
+                    app = unclaimed.pop(line.strip(), None)
+                    if app is not None:
+                        ordered.append(app)
+        except OSError:
+            pass
+        for app in self.apps:
+            if len(ordered) >= self.HOME_APP_LIMIT:
+                break
+            if app["desktop_id"] in unclaimed:
+                ordered.append(app)
+        return ordered[:self.HOME_APP_LIMIT] + [self._apps_library_tile]
+
+    def _save_home_app_order(self):
+        path = self._home_app_order_file()
+        try:
+            with open(path, "w") as order_file:
+                for app in self.home_apps:
+                    if not app.get("library"):
+                        order_file.write(f"{app['desktop_id']}\n")
+        except OSError as exc:
+            _log(f"Failed to save app order: {exc}")
+
+    def _load_app_icon_pixbuf(self, icon_name, size):
+        """App icon at `size`; themed names and absolute file paths both work."""
+        theme = Gtk.IconTheme.get_default()
+        if icon_name:
+            try:
+                if os.path.isfile(icon_name):
+                    return GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        icon_name, size, size, True)
+                return theme.load_icon(
+                    icon_name, size, Gtk.IconLookupFlags.FORCE_SIZE)
+            except Exception as exc:
+                _log(f"Home app icon load failed ({icon_name}): {exc}")
+        try:
+            return theme.load_icon("application-x-executable", size,
+                                   Gtk.IconLookupFlags.FORCE_SIZE)
+        except Exception:
+            return None
+
+    def _load_home_pixbufs(self):
+        size = max(16, int(self._car_sel_size * 0.62))
+        for app in self.home_apps:
+            key = app.get("desktop_id")
+            if app.get("library") or key in self._home_pixbufs:
+                continue
+            self._home_pixbufs[key] = self._load_app_icon_pixbuf(
+                app.get("icon"), size)
+        if self._home_library_pb is None:
+            lib_icon = os.path.expanduser(
+                "~/.config/console-de/icons/game-library.png")
+            if os.path.isfile(lib_icon):
+                try:
+                    self._home_library_pb = GdkPixbuf.Pixbuf.new_from_file(lib_icon)
+                except Exception as exc:
+                    _log(f"Apps Library icon load failed: {exc}")
+
+    def _create_home_apps_page(self):
+        """Apps tab page: same layout as the Games page, built for apps."""
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        page.set_hexpand(True)
+        page.set_vexpand(True)
+
+        self.home_carousel = Gtk.DrawingArea()
+        self.home_carousel.set_hexpand(True)
+        self.home_carousel.set_vexpand(False)
+        self.home_carousel.set_valign(Gtk.Align.START)
+        self.home_carousel.set_margin_top(self._sh_pct(7))
+        self.home_carousel.set_size_request(-1, self._sw_pct(15))
+        self.home_carousel.connect("draw", self._on_home_carousel_draw)
+        page.pack_start(self.home_carousel, False, False, 0)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                       spacing=self._font_px(10))
+        info.set_halign(Gtk.Align.START)
+        info.set_valign(Gtk.Align.END)
+        info.set_margin_start(self._sw_pct(10))
+        info.set_margin_bottom(self._sh_pct(4))
+        self.home_info_box = info
+
+        self.home_title = Gtk.Label(label="")
+        self.home_title.set_name("game-title")
+        self.home_title.set_halign(Gtk.Align.CENTER)
+        self.home_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.home_title.set_max_width_chars(28)
+        info.pack_start(self.home_title, False, False, self._font_px(6))
+
+        self.home_subtitle = Gtk.Label(label="")
+        self.home_subtitle.set_halign(Gtk.Align.CENTER)
+        self.home_subtitle.override_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.75, 0.78, 0.84, 1.0))
+        self.home_subtitle.set_name("game-subtitle")
+        info.pack_start(self.home_subtitle, False, False, self._font_px(4))
+
+        pill_events = (Gdk.EventMask.BUTTON_PRESS_MASK |
+                       Gdk.EventMask.BUTTON_RELEASE_MASK |
+                       Gdk.EventMask.ENTER_NOTIFY_MASK |
+                       Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.home_open_box = Gtk.EventBox()
+        self.home_open_box.set_size_request(self._sw_pct(20), self._sh_pct(7))
+        self.home_open_box.set_name("play-button")
+        self.home_open_box.set_valign(Gtk.Align.CENTER)
+        self.home_open_box.override_background_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.24, 0.24, 0.26, 0.4))
+        self.home_open_box.set_events(pill_events)
+        self.home_open_box.connect("button-press-event", self._on_home_open_press)
+        self.home_open_btn = Gtk.Label(label="Open")
+        self.home_open_btn.set_halign(Gtk.Align.CENTER)
+        self.home_open_btn.set_name("play-label")
+        self.home_open_box.add(self.home_open_btn)
+
+        container = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                            spacing=self._font_px(10))
+        container.set_halign(Gtk.Align.CENTER)
+        container.set_valign(Gtk.Align.CENTER)
+        container.pack_start(self.home_open_box, False, False, 0)
+
+        self.home_more_box = Gtk.EventBox()
+        self.home_more_box.set_size_request(self._sh_pct(7), self._sh_pct(7))
+        self.home_more_box.set_name("more-button")
+        self.home_more_box.set_valign(Gtk.Align.CENTER)
+        self.home_more_box.override_background_color(
+            Gtk.StateFlags.NORMAL, Gdk.RGBA(0.24, 0.24, 0.26, 0.4))
+        self.home_more_box.set_events(pill_events)
+        self.home_more_box.connect("button-press-event", self._on_home_more_press)
+        self.home_more_btn = Gtk.Label(label="...")
+        self.home_more_btn.set_halign(Gtk.Align.CENTER)
+        self.home_more_btn.set_valign(Gtk.Align.CENTER)
+        self.home_more_btn.set_justify(Gtk.Justification.CENTER)
+        self.home_more_btn.set_alignment(0.5, 0.5)
+        self.home_more_btn.set_name("more-label")
+        self.home_more_box.add(self.home_more_btn)
+        container.pack_start(self.home_more_box, False, False, 0)
+
+        info.pack_start(container, False, False, self._font_px(14))
+        page.pack_end(info, False, False, 0)
+
+        self._update_home_app_info()
+        self._set_pill_highlight(self.home_open_box, self.home_open_btn, False)
+        self._set_pill_highlight(self.home_more_box, self.home_more_btn, False)
+        return page
+
+    @staticmethod
+    def _set_pill_highlight(box, label, highlighted):
+        """White pill with black text when focused, translucent grey otherwise."""
+        box.override_background_color(
+            Gtk.StateFlags.NORMAL,
+            Gdk.RGBA(1, 1, 1, 1) if highlighted else Gdk.RGBA(0.24, 0.24, 0.26, 0.4))
+        label.override_color(
+            Gtk.StateFlags.NORMAL,
+            Gdk.RGBA(0, 0, 0, 1) if highlighted else Gdk.RGBA(1, 1, 1, 1))
+
+    def _set_home_open_highlight(self, highlighted):
+        self._set_pill_highlight(self.home_open_box, self.home_open_btn, highlighted)
+
+    def _set_home_more_highlight(self, highlighted):
+        self._set_pill_highlight(self.home_more_box, self.home_more_btn, highlighted)
+
+    def _update_home_app_info(self):
+        app = (self.home_apps[self.hsel]
+               if self.home_apps and 0 <= self.hsel < len(self.home_apps) else None)
+        if app is None or app.get("library"):
+            # Like the Game Library tile: no title, subtitle or buttons.
+            self.home_title.set_text("")
+            self.home_subtitle.set_text("")
+            self.home_open_box.set_visible(False)
+            self.home_more_box.set_visible(False)
+        else:
+            running = self._running_app_record(app) is not None
+            self.home_title.set_text(app["name"])
+            self.home_open_btn.set_text("Resume" if running else "Open")
+            self.home_subtitle.set_text("Running  ·  App" if running
+                                        else "Ready To Open  ·  App")
+            self.home_open_box.set_visible(True)
+            self.home_more_box.set_visible(True)
+
+    def _refresh_home_selection(self, prev=None):
+        """Update the Apps selection. prev = previous hsel (starts the belt anim)."""
+        if self.home_apps:
+            _log(f"Selected app: {self.home_apps[self.hsel]['name']}")
+        self._update_home_app_info()
+        if prev is not None and prev != self.hsel:
+            self._start_home_anim(prev)
+        elif prev is None:
+            self._cancel_home_anim()
+            self.home_carousel.queue_draw()
+
+    def _open_all_apps(self):
+        """Apps Library tile: open the All Apps grid."""
+        _log("Launch: Apps Library - opening All Apps")
+        self.home_open_focused = False
+        self.home_more_focused = False
+        self._set_home_open_highlight(False)
+        self._set_home_more_highlight(False)
+        self.asel = 0
+        self._set_tab(1)
+        self._all_apps_from_library = True  # B returns to the Apps tab
+        self.app_scrolled.get_vadjustment().set_value(0)
+
+    def _activate_home_selection(self):
+        if not self.home_apps or self.home_more_focused:
+            return
+        app = self.home_apps[self.hsel]
+        if app.get("library"):
+            self._open_all_apps()
+        else:
+            self._launch_app(app)
+
+    def _on_home_open_press(self, widget, event):
+        self._play_sfx("PS5_Select")
+        self._activate_home_selection()
+        return True
+
+    def _on_home_more_press(self, widget, event):
+        _log("Apps: More options button pressed")
+        return True
+
+    def _promote_home_app(self, app):
+        """Move a just-opened app to the front of the Apps carousel."""
+        items = [a for a in self.home_apps if not a.get("library")]
+        idx = next((i for i, a in enumerate(items) if a is app), None)
+        if idx == 0:
+            return False
+        if idx is not None:
+            items.insert(0, items.pop(idx))
+        else:
+            items.insert(0, app)
+        self.home_apps = (items[:self.HOME_APP_LIMIT] +
+                          [self._apps_library_tile])
+        self.hsel = 0
+        self._load_home_pixbufs()
+        self._refresh_home_selection()
+        self._save_home_app_order()
+        return True
+
+    # Belt animation: same easing, duration and morph as the Games carousel.
+
+    def _cancel_home_anim(self):
+        if self._h_anim_id is not None:
+            try:
+                self.home_carousel.remove_tick_callback(self._h_anim_id)
+            except Exception:
+                pass
+        self._h_anim_id = None
+        self._h_animating = False
+
+    def _home_grow_at(self, i, target_sel):
+        tgt = 1.0 if i == target_sel else 0.0
+        if not self._h_animating:
+            return tgt
+        frm = self._h_g_from[i] if i < len(self._h_g_from) else 0.0
+        return frm + (tgt - frm) * self._h_progress
+
+    def _start_home_anim(self, prev):
+        n = len(self.home_apps)
+        if self._h_animating:
+            offset_from = self._h_offset_current
+        else:
+            offset_from = self._carousel_offset_for_selection(prev)
+        grow_from = [self._home_grow_at(i, prev) for i in range(n)]
+        self._cancel_home_anim()
+
+        self._h_g_from = grow_from
+        self._h_offset_from = offset_from
+        self._h_offset_to = self._carousel_offset_for_selection(self.hsel)
+        self._h_offset_current = offset_from
+        self._h_progress = 0.0
+        self._h_clock = _FrameTimer()
+        if not self.home_carousel.get_mapped():
+            self.home_carousel.queue_draw()
+            return
+        self._h_animating = True
+        self._h_anim_id = self.home_carousel.add_tick_callback(self._on_home_tick)
+        self.home_carousel.queue_draw()
+
+    def _on_home_tick(self, widget, frame_clock):
+        elapsed = self._h_clock.advance(frame_clock)
+        progress = min(1.0, elapsed / self._h_duration)
+        eased = _cubic_bezier_y(progress)
+        self._h_progress = eased
+        self._h_offset_current = (
+            self._h_offset_from +
+            (self._h_offset_to - self._h_offset_from) * eased)
+        widget.queue_draw()
+        if progress >= 1.0:
+            self._h_anim_id = None
+            self._h_animating = False
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    @staticmethod
+    def _rounded_rect_path(cr, x, y, w, h, r):
+        r = max(0.0, min(r, w / 2.0, h / 2.0))
+        cr.new_sub_path()
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.arc(x + w - r, y + r, r, 3 * math.pi / 2, 2 * math.pi)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.close_path()
+
+    def _paint_home_tile_base(self, cr, x, y, w, h, selected=False):
+        """Flat translucent dark fill, as behind the Game Library tile art."""
+        cr.set_source_rgba(0.11, 0.13, 0.16, 0.85)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+
+    def _paint_home_library_tile(self, cr, x, y, w, h, selected):
+        pb = self._home_library_pb
+        if pb is not None:
+            self._paint_home_tile_base(cr, x, y, w, h)
+            # Custom icon: same treatment as the Game Library tile.
+            icon_scale = 1.76 if selected else 1.29
+            cr.save()
+            cr.translate(x + w * 0.5, y + h * 0.5)
+            cr.scale((w / pb.get_width()) * icon_scale,
+                     (h / pb.get_height()) * icon_scale)
+            cr.translate(-pb.get_width() * 0.5, -pb.get_height() * 0.5)
+            _set_source_pb(cr, pb, 0, 0)
+            cr.paint()
+            cr.restore()
+            return
+        # No icon file: a 2x2 grid of rounded squares.
+        self._paint_home_tile_base(cr, x, y, w, h, selected)
+        side = w * 0.17
+        gap = w * 0.06
+        total = side * 2 + gap
+        left = x + (w - total) / 2.0
+        top = y + (h - total) / 2.0
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.92)
+        for row in range(2):
+            for col in range(2):
+                self._rounded_rect_path(
+                    cr, left + col * (side + gap), top + row * (side + gap),
+                    side, side, side * 0.28)
+                cr.fill()
+
+    def _paint_home_app_tile(self, cr, x, y, w, h, pb, selected=False):
+        self._paint_home_tile_base(cr, x, y, w, h, selected)
+        if pb is None:
+            return
+        pw, ph = pb.get_width(), pb.get_height()
+        if pw <= 0 or ph <= 0:
+            return
+        scale = (w * 0.58) / max(pw, ph)
+        cr.save()
+        cr.translate(x + (w - pw * scale) / 2.0, y + (h - ph * scale) / 2.0)
+        cr.scale(scale, scale)
+        _set_source_pb(cr, pb, 0, 0)
+        cr.paint()
+        cr.restore()
+
+    def _on_home_carousel_draw(self, widget, cr):
+        """Apps tile belt: same geometry, motion and selection ring as Games."""
+        if not HAVE_CAIRO or not self.home_apps:
+            return False
+        vp_w = widget.get_allocated_width()
+        vp_h = widget.get_allocated_height()
+        if vp_w <= 0 or vp_h <= 0:
+            return False
+
+        sel = self.hsel
+        tile = self._car_tile
+        gap = self._car_gap
+        sel_size = self._car_sel_size
+        ring_m = self._car_ring_margin
+        ring_off = self._car_ring_off
+        radius = self._sw_pct(1.2)
+        belt_px = (self._h_offset_current if self._h_animating
+                   else self._carousel_offset_for_selection(sel))
+        ring_hidden = (self.tab_bar_focused or self.home_open_focused or
+                       self.home_more_focused)
+
+        x_cursor = self._car_first - belt_px
+        for i, app in enumerate(self.home_apps):
+            grow = self._home_grow_at(i, sel)
+            w = tile + (sel_size - tile) * grow
+            h = w
+            x = x_cursor
+            x_cursor += w + gap
+            y = ring_m * grow
+            ring_a = 0.0 if ring_hidden else grow
+
+            if x > vp_w + 10:
+                break
+            if x + w < -10:
+                continue
+
+            cr.save()
+            self._rounded_rect_path(cr, x, y, w, h, radius)
+            cr.clip()
+            if app.get("library"):
+                self._paint_home_library_tile(cr, x, y, w, h, ring_a > 0.5)
+            else:
+                self._paint_home_app_tile(
+                    cr, x, y, w, h, self._home_pixbufs.get(app.get("desktop_id")),
+                    ring_a > 0.5)
+            cr.restore()
+
+            if ring_a > 0.01:
+                self._paint_orbit_border(
+                    cr, x - ring_off, y - ring_off, w + 2 * ring_off,
+                    h + 2 * ring_off, radius,
+                    max(self._car_ring_w, self._font_px(1)), ring_a)
+
+            if ring_a > 0.5:
+                cr.save()
+                cr.select_font_face("SF Compact Display", cairo.FONT_SLANT_NORMAL,
+                                    cairo.FONT_WEIGHT_NORMAL)
+                cr.set_font_size(self._sw_pct(1.0))
+                cr.set_source_rgba(1.0, 1.0, 1.0, ring_a)
+                text = app.get("name", "")[:24]
+                tw = cr.text_extents(text)[2]
+                cr.move_to(x + w / 2 - tw / 2, y + h + self._sw_pct(1.8))
+                cr.show_text(text)
+                cr.restore()
+        return False
+
+
     def _start_carousel_anim(self, prev):
         """Start the belt morph: the strip slides while the old and new selected tiles
         shrink and grow, all on one clock. Rapid presses retarget from what is on screen."""
@@ -5947,8 +8217,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._car_offset_to = self._carousel_offset_for_selection(self.gsel)
         self._car_offset_current = offset_from
         self._car_progress = 0.0
-        self._car_start = time.monotonic()
-        self._car_duration = 0.26
+        self._car_clock = _FrameTimer()
+        self._car_duration = 0.34
 
         if not self.carousel.get_mapped():
             # Not on screen (e.g. another tab is showing): nothing to animate
@@ -5960,11 +8230,14 @@ class ShellWindow(Gtk.ApplicationWindow):
         self.carousel.queue_draw()
 
     def _on_carousel_tick(self, widget, frame_clock):
-        return GLib.SOURCE_CONTINUE if self._on_carousel_anim() else GLib.SOURCE_REMOVE
+        return (GLib.SOURCE_CONTINUE
+                if self._on_carousel_anim(frame_clock)
+                else GLib.SOURCE_REMOVE)
 
-    def _on_carousel_anim(self):
+    def _on_carousel_anim(self, frame_clock):
         """Advance the animation one step. Returns True while it should keep running."""
-        progress = min(1.0, (time.monotonic() - self._car_start) / self._car_duration)
+        elapsed = self._car_clock.advance(frame_clock)
+        progress = min(1.0, elapsed / self._car_duration)
         eased = _cubic_bezier_y(progress)
         self._car_progress = eased
         self._car_offset_current = (
@@ -6070,7 +8343,7 @@ class ShellWindow(Gtk.ApplicationWindow):
                 else:
                     cr.translate(x, y)
                     cr.scale(w / pb.get_width(), h / pb.get_height())
-                Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+                _set_source_pb(cr, pb, 0, 0)
                 cr.paint()
                 cr.restore()
             else:
@@ -6136,6 +8409,11 @@ class ShellWindow(Gtk.ApplicationWindow):
                         loaded[index] = pixbuf
                 except Exception as exc:
                     _log(f"Carousel art decode failed for {game.get('appid')}: {exc}")
+            for pixbuf in loaded.values():      # pre-render off the UI thread
+                try:
+                    _pb_surface(pixbuf)
+                except Exception:
+                    pass
             GLib.idle_add(self._publish_carousel_pixbufs, generation, games, loaded)
 
         threading.Thread(target=load_art, name="carousel-art-loader",
@@ -6274,6 +8552,8 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._steam_game_refresh_timer_id = GLib.timeout_add_seconds(
             4, self._refresh_steam_game_list)
         GLib.timeout_add_seconds(4, self._start_process_logging)
+        GLib.timeout_add_seconds(5, _ensure_natural_touchpad_scroll)
+        GLib.timeout_add_seconds(6, _ensure_alt_tab_keybinds)
         return False
 
     def _start_home_transition(self):
@@ -6553,6 +8833,8 @@ class ShellWindow(Gtk.ApplicationWindow):
             self.asel = 0
             self._sync_app_tiles_to_order()
             self._refresh_app_selection()
+        if promote_app is not None and self._promote_home_app(promote_app):
+            changed = True
         if changed or apps_changed:
             _log("Promoted recently launched item to front")
         self._promote_appid = None
@@ -6562,13 +8844,21 @@ class ShellWindow(Gtk.ApplicationWindow):
 
     def _find_steam_pid(self):
         """Find a running Steam process PID."""
+        return _swr("steam-pid", 2.0, self._scan_steam_pid)
+
+    @staticmethod
+    def _scan_steam_pid():
         try:
-            result = subprocess.run(
-                ["pgrep", "-x", "steam"],
-                capture_output=True, text=True, timeout=3)
-            if result.returncode == 0 and result.stdout.strip():
-                return int(result.stdout.strip().splitlines()[0])
-        except Exception:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry.name}/comm", "rb") as fh:
+                        if fh.read().strip() == b"steam":
+                            return int(entry.name)
+                except OSError:
+                    continue
+        except OSError:
             pass
         return None
 
@@ -6692,6 +8982,7 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _close_opened_application(self, record):
         """Request a close for the oldest app, then force it only if needed."""
         name = record.get("name", "Unknown app")
+        self._thaw_record(record)   # a stopped process cannot act on SIGTERM
         if record.get("kind") == "game":
             pids = self._find_game_processes_for(
                 record.get("appid"), name, record.get("pre_pids", set()))
@@ -6734,6 +9025,7 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _force_close_opened_application(self, record):
         """Finish closing an evicted app if it ignored the graceful request."""
         name = record.get("name", "Unknown app")
+        self._thaw_record(record)
         if record.get("kind") == "game":
             pids = self._find_game_processes_for(
                 record.get("appid"), name, record.get("pre_pids", set()))
@@ -6770,16 +9062,26 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._active_game_name = record.get("name", "")
         self._launch_pre_procs = set(record.get("pre_pids", set()))
         record["last_activated"] = time.monotonic()
+        record["last_foreground"] = time.monotonic()
+        self._front_record_id = record.get("id")
 
-    def _launch_app(self):
+    def _launch_app(self, app=None):
         self._cancel_home_foreground_enforcement()
-        app = self._selected_app()
         if app is None:
+            app = self._selected_app()
+        if app is None:
+            return
+        existing = self._running_app_record(app)
+        if existing is not None:
+            self._resume_app_record(existing)
             return
         cmd = re.sub(r'%[fFuUdDnNickvm]', '', app.get('exec', '')).strip()
         if not cmd:
             _log(f"App has no exec: {app['name']}")
             return
+        # Red (YouTube client) only reads the controller in its TV mode.
+        if "com.ktechpit.red" in cmd and not re.search(r"(^|\s)(--tv|-t|--music|-m)(\s|$)", cmd):
+            cmd += " --tv"
         self._ensure_open_application_slot()
         _log(f"Launch app: {app['name']} -> {cmd}")
         # Stop the menu music right away instead of waiting for a focus event
@@ -6788,8 +9090,16 @@ class ShellWindow(Gtk.ApplicationWindow):
         # Let the launched app take the fullscreen layer and focus.
         self._set_shell_layer("bottom")
         self.set_keep_above(False)
-        # Ungrab gamepad so the launched game can see it
-        self._ungrab_gamepad()
+        bridge = "com.ktechpit.red" in cmd
+        if bridge and self._bridge_keyboard_ready():
+            # Red's own gamepad support never saw the controller here, so the
+            # shell keeps the pad and types the matching keys into Red.
+            self._set_controller_owner("game")
+            self._bridge_release_all()
+        else:
+            bridge = False
+            # Ungrab gamepad so the launched game can see it
+            self._ungrab_gamepad()
         try:
             process = subprocess.Popen(
                 cmd, shell=True, env=_gpu_offload_env(),
@@ -6800,11 +9110,15 @@ class ShellWindow(Gtk.ApplicationWindow):
                 "id": self._opened_application_sequence,
                 "kind": "app", "name": app["name"], "command": cmd,
                 "opened_at": time.monotonic(), "process": process,
-                "pgid": process.pid,
+                "pgid": process.pid, "app": app, "bridge": bridge,
+                "app_key": app.get("desktop_id") or app.get("name"),
+                "last_foreground": time.monotonic(),
             }
             self._opened_applications.append(record)
+            self._front_record_id = record["id"]
             self._active_external_app = True
             self._active_external_launch_id = record["id"]
+            self._bridge_launch_id = record["id"] if bridge else None
             GLib.timeout_add(500, self._watch_external_app, record["id"], 0)
             # Background games remain registered and muted, but must not be
             # treated as the foreground audio/input owner while this app runs.
@@ -6847,6 +9161,9 @@ class ShellWindow(Gtk.ApplicationWindow):
         if launch_id in self._finished_external_ids:
             return False
         self._finished_external_ids.add(launch_id)
+        if launch_id == self._bridge_launch_id:
+            self._bridge_release_all()
+            self._bridge_launch_id = None
         _log(f"Launched app {launch_id} exited")
         self._opened_applications = [
             r for r in self._opened_applications if r.get("id") != launch_id]
@@ -6880,6 +9197,88 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._resume_music()
         return False
 
+    def _resume_game_record(self, appid, name):
+        """Bring an already-running (possibly frozen) game back to the front."""
+        appid = str(appid or "")
+        previous_appid = str(self._active_game_appid or "")
+        game_record = self._opened_game_record(appid)
+        resume_specific_game = bool(
+            game_record is not None and previous_appid != appid)
+        _log(f"Resume background game: {name} (appid={appid})")
+        # Resuming counts as opening: bump it to the front of the carousel
+        # (applied as soon as the DE loses focus to the game).
+        self._schedule_promote(appid=appid)
+        if game_record is not None:
+            self._activate_game_record(game_record)
+            self._game_session_active = True
+            self._game_handoff_confirmed = True
+            self._game_handoff_time = time.monotonic()
+            self._game_missing_since = None
+        self._active_external_app = False
+        self._active_external_launch_id = None
+        if self._background_suspend_timer is not None:
+            try:
+                GLib.source_remove(self._background_suspend_timer)
+            except Exception:
+                pass
+            self._background_suspend_timer = None
+        self._user_requested_de_foreground = False
+        # Keep DE ownership until the compositor has actually moved focus
+        # away. This resumes the existing game window instead of asking
+        # Steam to relaunch an app that is already running.
+        self._set_controller_owner("de")
+        self._control_center_return_to_game = False
+        self._pause_music()
+        self._update_play_button_label()
+        # A mapped layer-shell surface can retain its old layer and
+        # keyboard focus in Labwc after set_layer()/set_keyboard_mode().
+        # Unmap it first so the background layer and non-interactive
+        # keyboard mode are committed when it is mapped again. This lets
+        # the already-running game regain focus without a window-switcher
+        # detour.
+        remap_shell = bool(self._shell_layer_shell and self.get_mapped())
+        if remap_shell:
+            self.hide()
+        self.set_accept_focus(False)
+        self._set_shell_layer("bottom")
+        self.set_keep_above(False)
+        steam_pid = self._find_steam_pid()
+        if steam_pid is not None:
+            self._wake_steam_process(steam_pid)
+        if remap_shell:
+            self.show()
+            _log("DE layer remapped to background before game resume")
+        else:
+            # Without layer-shell support, changing keep-above does not
+            # reliably return keyboard focus beneath a fullscreen GTK
+            # window. Iconify the DE to force the compositor to reactivate
+            # the already-running game underneath it.
+            self.iconify()
+            _log("DE window iconified to return focus to the running game")
+        if resume_specific_game:
+            # Steam routes an -applaunch request for an already-running
+            # AppID to that game's existing instance, allowing selection
+            # of an older entry while other games remain open.
+            try:
+                subprocess.Popen(
+                    ["steam", "-silent", "-applaunch", appid],
+                    env=_gpu_offload_env(), stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True)
+                _log(f"Requested existing Steam game to foreground: {appid}")
+            except Exception as exc:
+                _log(f"Could not foreground selected Steam game {appid}: {exc}")
+        else:
+            # Preserve the established handoff for the most recently
+            # focused game; it avoids the task-switcher flash.
+            GLib.timeout_add(120, self._focus_previous_window_after_resume)
+            _log("Resume requested; scheduling explicit Labwc game focus")
+        if game_record is not None:
+            game_record["focus_ok"] = False
+            GLib.timeout_add(250, self._focus_record_window, game_record)
+        if self._game_check_timer_id is None:
+            self._game_check_timer_id = GLib.timeout_add(
+                200, self._check_game_launched)
+
     def _play_selected(self):
         self._cancel_home_foreground_enforcement()
         g = self.games[self.gsel]
@@ -6888,82 +9287,7 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._open_all_games()
             return
         if self._is_background_resume_selection():
-            appid = str(g.get("appid") or "")
-            previous_appid = str(self._active_game_appid or "")
-            game_record = self._opened_game_record(appid)
-            resume_specific_game = bool(
-                game_record is not None and previous_appid != appid)
-            _log(f"Resume background game: {g['name']} (appid={appid})")
-            # Resuming counts as opening: bump it to the front of the carousel
-            # (applied as soon as the DE loses focus to the game).
-            self._schedule_promote(appid=appid)
-            if game_record is not None:
-                self._activate_game_record(game_record)
-                self._game_session_active = True
-                self._game_handoff_confirmed = True
-                self._game_handoff_time = time.monotonic()
-                self._game_missing_since = None
-            self._active_external_app = False
-            self._active_external_launch_id = None
-            if self._background_suspend_timer is not None:
-                try:
-                    GLib.source_remove(self._background_suspend_timer)
-                except Exception:
-                    pass
-                self._background_suspend_timer = None
-            self._user_requested_de_foreground = False
-            # Keep DE ownership until the compositor has actually moved focus
-            # away. This resumes the existing game window instead of asking
-            # Steam to relaunch an app that is already running.
-            self._set_controller_owner("de")
-            self._control_center_return_to_game = False
-            self._pause_music()
-            self._update_play_button_label()
-            # A mapped layer-shell surface can retain its old layer and
-            # keyboard focus in Labwc after set_layer()/set_keyboard_mode().
-            # Unmap it first so the background layer and non-interactive
-            # keyboard mode are committed when it is mapped again. This lets
-            # the already-running game regain focus without a window-switcher
-            # detour.
-            remap_shell = bool(self._shell_layer_shell and self.get_mapped())
-            if remap_shell:
-                self.hide()
-            self.set_accept_focus(False)
-            self._set_shell_layer("bottom")
-            self.set_keep_above(False)
-            steam_pid = self._find_steam_pid()
-            if steam_pid is not None:
-                self._wake_steam_process(steam_pid)
-            if remap_shell:
-                self.show()
-                _log("DE layer remapped to background before game resume")
-            else:
-                # Without layer-shell support, changing keep-above does not
-                # reliably return keyboard focus beneath a fullscreen GTK
-                # window. Iconify the DE to force the compositor to reactivate
-                # the already-running game underneath it.
-                self.iconify()
-                _log("DE window iconified to return focus to the running game")
-            if resume_specific_game:
-                # Steam routes an -applaunch request for an already-running
-                # AppID to that game's existing instance, allowing selection
-                # of an older entry while other games remain open.
-                try:
-                    subprocess.Popen(
-                        ["steam", "-silent", "-applaunch", appid],
-                        env=_gpu_offload_env(), stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, start_new_session=True)
-                    _log(f"Requested existing Steam game to foreground: {appid}")
-                except Exception as exc:
-                    _log(f"Could not foreground selected Steam game {appid}: {exc}")
-            else:
-                # Preserve the established handoff for the most recently
-                # focused game; it avoids the task-switcher flash.
-                GLib.timeout_add(120, self._focus_previous_window_after_resume)
-                _log("Resume requested; scheduling explicit Labwc game focus")
-            if self._game_check_timer_id is None:
-                self._game_check_timer_id = GLib.timeout_add(
-                    200, self._check_game_launched)
+            self._resume_game_record(g.get("appid"), g["name"])
             return
 
         _log(f"Launch: {g['name']} (appid={g.get('appid')})")
@@ -6983,7 +9307,9 @@ class ShellWindow(Gtk.ApplicationWindow):
             "pids": set(), "ever_seen": False,
             "last_seen": time.monotonic(),
         }
+        game_record["last_foreground"] = time.monotonic()
         self._opened_applications.append(game_record)
+        self._front_record_id = game_record["id"]
         _log(f"Tracked opened app {game_record['id']}/"
              f"{self._opened_application_limit}: {game_record['name']} "
              f"(appid={game_record['appid']})")
@@ -7017,7 +9343,7 @@ class ShellWindow(Gtk.ApplicationWindow):
         self._pause_music()
         self._launch_cover_clip_width = 0
         self._launch_cover_anim_id = None
-        self._launch_cover_anim_start = time.monotonic()
+        self._launch_cover_anim_start = None  # set on the first animation frame
 
         # Load game background art
         art_pb = None
@@ -7031,6 +9357,13 @@ class ShellWindow(Gtk.ApplicationWindow):
                 else:
                     _log("LAUNCH COVER: art pixbuf failed")
         self._launch_cover_art_pb = art_pb
+        self._launch_cover_surface = None
+        self._launch_cover_prev_clip = 0
+        if art_pb is not None and HAVE_CAIRO:
+            # Convert the art to an opaque Cairo surface once, before the
+            # first frame; converting the pixbuf on every frame was the stall.
+            self._launch_cover_surface = self._build_launch_cover_surface(
+                art_pb, self._sw, self._sh)
 
         use_layer_shell = self._shell_layer_shell
         if use_layer_shell:
@@ -7076,9 +9409,12 @@ class ShellWindow(Gtk.ApplicationWindow):
             da.show_all()
 
         # Animate reveal from left
-        self._launch_cover_anim_id = GLib.timeout_add(16, self._animate_launch_cover)
+        # Frame-clock driven: one step per display frame at any refresh rate.
+        self._launch_cover_anim_id = self._launch_cover_da.add_tick_callback(
+            self._animate_launch_cover)
 
         self._launch_show_time = time.monotonic()
+        self._launch_cover_animating = True
         self._game_handoff_confirmed = False
         self._game_session_active = False
         self._game_handoff_time = None
@@ -7094,8 +9430,28 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._game_check_timer_id = GLib.timeout_add(
                 200, self._check_game_launched)
 
+    @staticmethod
+    def _build_launch_cover_surface(pb, w, h):
+        """Opaque, screen-sized Cairo copy of the cover art (art anchored top-left)."""
+        w, h = int(w), int(h)
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+        cr = cairo.Context(surface)
+        cr.set_source_rgb(0, 0, 0)
+        cr.paint()
+        pw, ph = pb.get_width(), pb.get_height()
+        if pw > 0 and ph > 0:
+            scale = max(w / pw, h / ph)
+            nw, nh = max(1, int(pw * scale)), max(1, int(ph * scale))
+            if (nw, nh) != (pw, ph):
+                pb = _scaled_pb(pb, nw, nh)
+            _set_source_pb(cr, pb, max(0, (w - nw) // 2),
+                                        max(0, (h - nh) // 2))
+            cr.paint()
+        surface.flush()
+        return surface
+
     def _draw_launch_cover(self, widget, cr):
-        """Draw launch cover art revealed from the left edge."""
+        """Draw the cached cover art revealed from the left edge."""
         if not HAVE_CAIRO:
             return False
         alloc = widget.get_allocation()
@@ -7110,73 +9466,71 @@ class ShellWindow(Gtk.ApplicationWindow):
             cr.fill()
             return False
 
-        # Draw the art clipped to the current reveal width (expands left->right)
+        surface = getattr(self, "_launch_cover_surface", None)
+        if surface is None or (surface.get_width(), surface.get_height()) != (w, h):
+            if w <= 0 or h <= 0:
+                return False
+            surface = self._launch_cover_surface = \
+                self._build_launch_cover_surface(pb, w, h)
+
+        # GTK clips cr to the freshly revealed strip; a plain opaque copy of
+        # the cached surface is all each frame has to do.
         cr.save()
         cr.rectangle(0, 0, min(clip_w, w), h)
         cr.clip()
-
-        # Scale art to cover the screen
-        pw, ph = pb.get_width(), pb.get_height()
-        if pw > 0 and ph > 0:
-            scale = max(w / pw, h / ph)
-            nw, nh = max(1, int(pw * scale)), max(1, int(ph * scale))
-            # Scale once per size, not on every animation frame.
-            cache = getattr(self, "_launch_cover_scaled", None)
-            if cache is None or cache[0] != (nw, nh, id(pb)):
-                cache = ((nw, nh, id(pb)), pb.scale_simple(
-                    nw, nh, GdkPixbuf.InterpType.BILINEAR))
-                self._launch_cover_scaled = cache
-            pb_scaled = cache[1]
-            # Center the scaled art
-            x = max(0, (w - nw) // 2)
-            y = max(0, (h - nh) // 2)
-            Gdk.cairo_set_source_pixbuf(cr, pb_scaled, x, y)
-            cr.paint()
-
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_surface(surface, 0, 0)
+        cr.paint()
         cr.restore()
         return False
 
-    def _animate_launch_cover(self):
-        """Animate the launch cover reveal from left to right with ease-out."""
-        da = getattr(self, "_launch_cover_da", None)
-        if da is None:
-            return False
-
-        start = getattr(self, "_launch_cover_anim_start", None)
-        if start is None:
-            return False
-
-        alloc = da.get_allocation()
-        w = alloc.width
+    def _animate_launch_cover(self, da, frame_clock):
+        """Reveal the launch cover left to right with an ease-out, once per frame."""
+        if da is not getattr(self, "_launch_cover_da", None):
+            return GLib.SOURCE_REMOVE
+        if getattr(self, "_launch_cover_anim_start", None) is None and \
+                not getattr(self, "_launch_cover_animating", False):
+            return GLib.SOURCE_REMOVE
+        w = da.get_allocated_width()
+        h = da.get_allocated_height()
         if w <= 0:
-            return True
+            return GLib.SOURCE_CONTINUE
 
-        # Time-based ease-out: fast start, smooth deceleration (300ms total)
-        elapsed = time.monotonic() - start
-        duration = 0.30
-        t = min(1.0, elapsed / duration)
-        # Cubic ease-out: 1 - (1 - t)^3
-        progress = 1.0 - (1.0 - t) ** 3
+        # Start the clock on the first frame we actually get to draw, so the
+        # time spent creating the window is not eaten from the animation.
+        now = frame_clock.get_frame_time() / 1_000_000.0
+        if getattr(self, "_launch_cover_anim_start", None) is None:
+            self._launch_cover_anim_start = now
+        t = min(1.0, max(0.0, (now - self._launch_cover_anim_start) / 0.30))
+        progress = 1.0 - (1.0 - t) ** 3   # cubic ease-out
 
-        clip_w = int(w * progress)
+        previous = int(getattr(self, "_launch_cover_prev_clip", 0))
+        clip_w = int(round(w * progress))
         self._launch_cover_clip_width = clip_w
-
-        da.queue_draw()
+        if clip_w > previous:
+            # Only the newly revealed strip needs repainting.
+            da.queue_draw_area(max(0, previous - 1), 0,
+                               clip_w - previous + 2, h)
+            self._launch_cover_prev_clip = clip_w
 
         if t >= 1.0:
             self._launch_cover_anim_id = None
-            return False
-        return True
+            self._launch_cover_animating = False
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
 
     def _hide_launch_cover(self):
         _log("LAUNCH COVER: hidden")
         self._launch_show_time = None
         self._launch_cover_anim_start = None
+        self._launch_cover_animating = False
         # Stop any in-progress animation
         anim_id = getattr(self, "_launch_cover_anim_id", None)
         if anim_id is not None:
             try:
-                GLib.source_remove(anim_id)
+                cover_da = getattr(self, "_launch_cover_da", None)
+                if cover_da is not None:
+                    cover_da.remove_tick_callback(anim_id)
             except Exception:
                 pass
             self._launch_cover_anim_id = None
@@ -7186,6 +9540,7 @@ class ShellWindow(Gtk.ApplicationWindow):
             self._launch_cover = None
             self._launch_cover_da = None
             self._launch_cover_art_pb = None
+            self._launch_cover_surface = None
             self._launch_cover_scaled = None
             self._launch_cover_clip_width = 0
             try:
@@ -7228,6 +9583,13 @@ class ShellWindow(Gtk.ApplicationWindow):
         return procs
 
     def _find_game_processes_for(self, appid, game_name, pre_pids=None):
+        """Cached (stale-while-revalidate) so /proc is never scanned on the UI thread."""
+        key = ("game", str(appid or ""), game_name or "",
+               frozenset(str(p) for p in (pre_pids or ())))
+        return set(_swr(key, 0.7, lambda: self._scan_game_processes(
+            appid, game_name, pre_pids)))
+
+    def _scan_game_processes(self, appid, game_name, pre_pids=None):
         """Find one game's processes without confusing other Steam titles."""
         appid = str(appid or "")
         title = re.sub(r"[^a-z0-9]+", " ",
@@ -7304,6 +9666,13 @@ class ShellWindow(Gtk.ApplicationWindow):
                 self._launch_game_seen_at is None):
             self._game_check_timer_id = None
             return False
+        if not self._active_game_appid and self._launch_cover is None:
+            # An app (or Home) is in front and no game is the current one, so
+            # "the active game is gone" must not be read as the game exiting;
+            # that used to raise Home over the app. Resuming a game restarts
+            # this timer, and exits of background games are tracked per record.
+            self._game_check_timer_id = None
+            return False
         game_running = bool(
             self._active_game_appid and self._is_launched_game_running())
         if game_running and self._launch_game_seen_at is None:
@@ -7350,7 +9719,7 @@ class ShellWindow(Gtk.ApplicationWindow):
 
     def _set_controller_owner(self, owner):
         """Route controller events only to the current top interaction layer."""
-        if owner not in ("de", "control_center", "game"):
+        if owner not in ("de", "control_center", "game", "switcher"):
             raise ValueError(f"Invalid controller owner: {owner}")
         previous = self._controller_owner
         self._controller_owner = owner
@@ -7433,6 +9802,10 @@ class ShellWindow(Gtk.ApplicationWindow):
                     pass
                 setattr(self, tick_attr, None)
         _log("=== Session ended (Ctrl+Alt+Del or logout) ===")
+        try:
+            self._thaw_all_records()
+        except Exception:
+            pass
         _log("ShellWindow destroyed")
         if self._background_game_suspended:
             self._resume_background_game()
@@ -7674,6 +10047,9 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _on_focus_in(self, widget, event):
         """Ignore incidental focus while a launched game owns the session."""
         _log("Focus: gained (DE)")
+        if self._app_owns_screen():
+            _log("Ignoring DE focus; an opened app/game is in front")
+            return False
         if self._active_external_app:
             _ext_id = self._active_external_launch_id
             self._active_external_app = False
@@ -7735,6 +10111,8 @@ class ShellWindow(Gtk.ApplicationWindow):
                 if not self._shell_layer_shell:
                     self.iconify()
             return False
+        if self._app_owns_screen():
+            return False
         if not self._active_game_appid:
             self._resume_music()
         # Wait for focus to settle: games can briefly bounce focus through the
@@ -7752,6 +10130,9 @@ class ShellWindow(Gtk.ApplicationWindow):
     def _restore_de_layer_if_active(self):
         """Put the DE above Steam after focus has returned and settled."""
         self._focus_restore_timer = None
+        if self._app_owns_screen():
+            _log("Skipped DE restore; an opened app/game is in front")
+            return False
         if self._user_requested_de_foreground and self._active_game_appid:
             game_running = self._is_launched_game_running()
             if game_running or self._game_session_active:
@@ -8194,7 +10575,9 @@ def main():
 
     def on_command_line(a, command_line):
         args = command_line.get_arguments()
-        if "--control-center" in args:
+        if "--switcher" in args or "--switcher-prev" in args:
+            open_switcher(-1 if "--switcher-prev" in args else 1)
+        elif "--control-center" in args:
             _log("Control Center requested through shell command line")
             window = current_window["window"]
             if window is not None:
@@ -8205,6 +10588,17 @@ def main():
         else:
             a.activate()
         return 0
+
+    def open_switcher(step):
+        window = current_window["window"]
+        if window is not None:
+            GLib.idle_add(window._switcher_trigger, step, True)
+
+    for action_name, action_step in (("switcher-next", 1), ("switcher-prev", -1)):
+        action = Gio.SimpleAction.new(action_name, None)
+        action.connect("activate",
+                       lambda _a, _p, step=action_step: open_switcher(step))
+        app.add_action(action)
 
     app.connect("activate", on_activate)
     app.connect("command-line", on_command_line)
